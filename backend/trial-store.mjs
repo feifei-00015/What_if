@@ -3,7 +3,6 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { plannedLevels, SUBTREE_MODES, isSubtreeStrategy, subtreeTask, subtreeProgress, markSubtreeStage } from '../web/generation-flow.mjs';
 
-const DEFAULT_LIMITS = { guestStoriesPerDay: 1, siteStoriesPerDay: 50, storyModelCalls: 80, siteModelCallsPerDay: 1000 };
 const MODE_DEPTH = { light: 8, normal: 12, deep: 15 };
 const CLAIM_MS = 15 * 60 * 1000;
 
@@ -12,10 +11,6 @@ export class TrialError extends Error {
     super(message);
     this.status = status;
   }
-}
-
-function dayAt(time) {
-  return new Date(time + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 function visitorId(token) {
@@ -71,26 +66,24 @@ function stripLegacy(data) {
       for (const child of node.children || []) walk(child, depth + 1);
     }
     walk(old.root, 0);
-    stories[id] = { id, visitorId: old.visitorId, mode: old.mode, funding: old.funding || 'site',
-      generationStrategy: old.generationStrategy, createdDay: old.createdDay, targetDepth: old.targetDepth,
-      status: old.status, createdAt: old.createdAt, modelCalls: old.modelCalls || 0,
-      callsByDay: old.callsByDay || {}, prepared: !!old.frame, rootId: old.root.id, nodes };
+    stories[id] = { id, visitorId: old.visitorId, mode: old.mode,
+      generationStrategy: old.generationStrategy, targetDepth: old.targetDepth,
+      status: old.status, createdAt: old.createdAt, prepared: !!old.frame, rootId: old.root.id, nodes };
   }
   for (const guest of Object.values(data.guests || {})) guest.currentStoryId = guest.activeStoryId || null;
-  return { version: 2, guests: data.guests || {}, stories, days: data.days || {} };
+  return { version: 2, guests: data.guests || {}, stories };
 }
 
-export function createTrialStore(filePath, { now = Date.now, limits = {}, stateBackend } = {}) {
-  const caps = { ...DEFAULT_LIMITS, ...limits };
+export function createTrialStore(filePath, { now = Date.now, stateBackend } = {}) {
   let pending = Promise.resolve();
-  let memory = { version: 2, guests: {}, stories: {}, days: {} };
+  let memory = { version: 2, guests: {}, stories: {} };
 
   async function load() {
     if (stateBackend) return (await stateBackend.load()).data;
     if (!filePath) return memory;
     try { return stripLegacy(JSON.parse(await readFile(filePath, 'utf8'))); }
     catch (error) {
-      if (error.code === 'ENOENT') return { version: 2, guests: {}, stories: {}, days: {} };
+      if (error.code === 'ENOENT') return { version: 2, guests: {}, stories: {} };
       throw error;
     }
   }
@@ -134,21 +127,28 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
   }
 
   function guestStatus(guest) {
-    const day = dayAt(now());
-    const starts = guest.starts[day] || 0;
-    const completed = guest.completed[day] || 0;
     return {
-      day,
-      remainingToday: Math.max(0, caps.guestStoriesPerDay - starts),
-      completedToday: completed,
-      keyPromptRequired: starts >= caps.guestStoriesPerDay && completed >= caps.guestStoriesPerDay,
       activeStoryId: guest.activeStoryId,
       currentStoryId: guest.currentStoryId || null,
     };
   }
 
   return {
-    async scrubLegacy() { return change(() => {}); },
+    async scrubLegacy() {
+      return change(data => {
+        delete data.days;
+        for (const guest of Object.values(data.guests)) {
+          delete guest.starts;
+          delete guest.completed;
+        }
+        for (const story of Object.values(data.stories)) {
+          delete story.funding;
+          delete story.createdDay;
+          delete story.modelCalls;
+          delete story.callsByDay;
+        }
+      });
+    },
     async guest(token) {
       return change(data => {
         let id;
@@ -156,7 +156,9 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
         if (!id || !data.guests[id]) {
           token = randomBytes(32).toString('base64url');
           id = visitorId(token);
-          data.guests[id] = { createdAt: now(), starts: {}, completed: {}, activeStoryId: null, currentStoryId: null };
+          // Older FC versions read these maps even when free generation is disabled.
+          data.guests[id] = { createdAt: now(), activeStoryId: null, currentStoryId: null,
+            ...(stateBackend ? { starts: {}, completed: {} } : {}) };
         }
         return { token, ...guestStatus(data.guests[id]) };
       });
@@ -168,11 +170,11 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
         return guestStatus(guest);
       });
     },
-    async createStory(token, { scenario, context, mode, funding = 'site', generationStrategy }) {
+    async createStory(token, { scenario, context, mode, generationStrategy }) {
       if (typeof context !== 'string' || !context.trim() || context.length > 12000 ||
           typeof scenario !== 'string' || !scenario.trim() || scenario.length > 2000 ||
           (generationStrategy !== undefined && !isSubtreeStrategy(generationStrategy)) ||
-          !Object.hasOwn(MODE_DEPTH, mode) || !['site', 'own'].includes(funding)) {
+          !Object.hasOwn(MODE_DEPTH, mode)) {
         throw new TrialError(400, '请填写故事和“如果”，并选择有效的推演模式');
       }
       return change(data => {
@@ -180,28 +182,18 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
         const guest = data.guests[id];
         if (!guest) throw new TrialError(401, '访客凭证已失效，请刷新页面');
         if (guest.activeStoryId) throw new TrialError(409, '你还有未完成的故事，请先继续或放弃它');
-        const day = dayAt(now());
-        if (funding === 'site') {
-          const site = data.days[day] ||= { stories: 0, modelCalls: 0 };
-          if ((guest.starts[day] || 0) >= caps.guestStoriesPerDay) throw new TrialError(429, '今天的免费新故事次数已用完，可配置自己的模型 API 继续使用');
-          if (site.stories >= caps.siteStoriesPerDay || site.modelCalls >= caps.siteModelCallsPerDay) {
-            throw new TrialError(429, '今天的全站体验额度已用完，可配置自己的模型 API 继续使用');
-          }
-          guest.starts[day] = (guest.starts[day] || 0) + 1;
-          site.stories++;
-        }
         if (guest.currentStoryId) delete data.stories[guest.currentStoryId];
         const storyId = randomUUID();
         const rootId = randomUUID();
         const targetDepth = isSubtreeStrategy(generationStrategy) ? SUBTREE_MODES[mode].depth : MODE_DEPTH[mode];
-        data.stories[storyId] = { id: storyId, visitorId: id, mode, funding, generationStrategy,
-          createdDay: day, targetDepth, status: 'running', createdAt: now(), modelCalls: 0,
-          callsByDay: {}, prepared: false, rootId,
+        data.stories[storyId] = { id: storyId, visitorId: id, mode, generationStrategy,
+          ...(stateBackend ? { funding: 'own', modelCalls: 0, callsByDay: {} } : {}),
+          targetDepth, status: 'running', createdAt: now(), prepared: false, rootId,
           nodes: { [rootId]: { children: [], terminal: false, depth: 0, stage: 0, called: false } } };
         guest.activeStoryId = storyId;
         guest.currentStoryId = storyId;
-        return { id: storyId, scenario: scenario.trim(), context: context.trim(), mode, funding,
-          ...(generationStrategy ? { generationStrategy } : {}), createdDay: day, targetDepth,
+        return { id: storyId, scenario: scenario.trim(), context: context.trim(), mode,
+          ...(generationStrategy ? { generationStrategy } : {}), targetDepth,
           status: 'running', frame: null,
           root: { id: rootId, title: scenario.trim(), story: '', terminal: false, children: [] } };
       });
@@ -209,8 +201,8 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
     async getStory(token, storyId) {
       return view(data => {
         const { story } = owned(data, token, storyId);
-        return { id: story.id, status: story.status, funding: story.funding, mode: story.mode,
-          generationStrategy: story.generationStrategy, modelCalls: story.modelCalls,
+        return { id: story.id, status: story.status, mode: story.mode,
+          generationStrategy: story.generationStrategy,
           root: metadataTree(story) };
       });
     },
@@ -221,7 +213,7 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
         if (story.prepareClaim && now() - story.prepareClaim.at < CLAIM_MS) throw new TrialError(409, '故事正在整理中，请稍后继续');
         const claim = randomUUID();
         story.prepareClaim = { id: claim, at: now() };
-        return { claim, funding: story.funding };
+        return { claim };
       });
     },
     async finishPrepare(token, storyId, claim, frame) {
@@ -263,7 +255,7 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
         if (!Number.isInteger(requestedLevels) || requestedLevels !== levels) throw new TrialError(400, '推演层数与当前故事不一致');
         const claim = randomUUID();
         node.claim = { id: claim, at: now() };
-        return { claim, funding: story.funding, input: { mode: story.mode,
+        return { claim, input: { mode: story.mode,
           targetDepth: story.targetDepth, generationStrategy: story.generationStrategy,
           depth: node.depth, levels,
           ...(staged ? { stage: task.stage } : {}) } };
@@ -288,10 +280,6 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
           : !hasPending(root, 0, story.targetDepth)) {
           story.status = 'complete';
           story.completedAt = now();
-          if (story.funding === 'site') {
-            const day = story.createdDay || dayAt(story.createdAt);
-            guest.completed[day] = (guest.completed[day] || 0) + 1;
-          }
           if (guest.activeStoryId === storyId) guest.activeStoryId = null;
         }
         return structuredClone(children);
@@ -304,7 +292,7 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
         if (node?.claim?.id === claim) delete node.claim;
       });
     },
-    async consumeModelCall(token, storyId, branchId, claim) {
+    async touchClaim(token, storyId, branchId, claim) {
       return change(data => {
         const { story } = owned(data, token, storyId);
         if (branchId) {
@@ -312,17 +300,6 @@ export function createTrialStore(filePath, { now = Date.now, limits = {}, stateB
           if (node?.claim?.id !== claim) throw new TrialError(409, '分支生成请求已失效');
           node.claim.at = now();
         } else if (story.prepareClaim?.id !== claim) throw new TrialError(409, '故事整理请求已失效');
-        const day = dayAt(now());
-        const site = data.days[day] ||= { stories: 0, modelCalls: 0 };
-        if (story.funding === 'site' && (story.callsByDay[day] || 0) >= caps.storyModelCalls) {
-          throw new TrialError(429, '这个故事今天的推演额度已用完，明天可以继续当前故事');
-        }
-        if (story.funding === 'site' && site.modelCalls >= caps.siteModelCallsPerDay) {
-          throw new TrialError(429, '今天的全站推演额度已用完，明天可以继续当前故事');
-        }
-        story.modelCalls++;
-        story.callsByDay[day] = (story.callsByDay[day] || 0) + 1;
-        if (story.funding === 'site') site.modelCalls++;
       });
     },
     async abandon(token, storyId) {

@@ -1,12 +1,11 @@
 import { createServer } from '../backend/server.mjs';
+import { createTrialStore } from '../backend/trial-store.mjs';
 
 const port = Number(process.env.DEMO_PORT || 8000);
 const app = createServer({
-  baseUrl: 'https://mock.example/v1',
-  defaultModel: 'mock-model',
-  storedApiKey: 'demo-only',
   allowedOrigin: `http://localhost:${port}`,
   serveWeb: true,
+  trialStore: createTrialStore(),
   fetchImpl: async (_url, options) => {
     const request = JSON.parse(options.body);
     const input = JSON.parse(request.messages[1].content);

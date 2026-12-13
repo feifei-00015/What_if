@@ -57,6 +57,6 @@ export function layoutTree(root, { openIds = [], scale = 1 } = {}) {
 }
 
 export function zoomAt(view, scale, x, y) {
-  const k = Math.max(0.3, Math.min(1, scale));
+  const k = Math.max(0.3, Math.min(.7, scale));
   return { k, x: x - (x - view.x) * k / view.k, y: y - (y - view.y) * k / view.k };
 }

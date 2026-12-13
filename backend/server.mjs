@@ -38,12 +38,12 @@ function branchResponseSchema(levels, maxChildren) {
 
 function normalizeFrame(frame) {
   if (!frame || typeof frame.premise !== 'string' || !frame.premise.trim() || frame.premise.length > 2000) {
-    throw new Error('故事脉络格式不正确');
+    throw new ModelResponseError('故事脉络格式不正确', 'invalid_frame');
   }
   function list(value) {
     if (!Array.isArray(value) || value.length > 12 ||
         value.some(item => typeof item !== 'string' || !item.trim() || item.length > 180)) {
-      throw new Error('故事脉络格式不正确');
+      throw new ModelResponseError('故事脉络格式不正确', 'invalid_frame');
     }
     return value;
   }
@@ -57,11 +57,11 @@ function normalizeBranches(branches, levels, limits) {
   let count = 0;
   let leaves = 0;
   function invalid(path, reason) {
-    throw new Error(`模型返回的分支格式不正确：${path} ${reason}`);
+    throw new ModelResponseError(`模型返回的分支格式不正确：${path} ${reason}`, 'invalid_branch');
   }
   function normalize(list, depth, path = 'branches') {
     if (!Array.isArray(list)) invalid(path, '应为数组');
-    if (list.length > limits.children) throw new Error(`模型返回的子分支超过 ${limits.children} 个上限`);
+    if (list.length > limits.children) throw new ModelResponseError(`模型返回的子分支超过 ${limits.children} 个上限`, 'branch_limit');
     return list.map((branch, index) => {
       count++;
       const here = `${path}[${index}]`;
@@ -119,7 +119,7 @@ function retainRoutes(branches, selection, count, routes, requiredGroups) {
   if (!selection || Object.keys(selection).length !== 1 || !Array.isArray(paths) ||
       paths.length !== count || new Set(paths).size !== count || paths.some(path => !allowed.has(path)) ||
       requiredGroups.some(group => !paths.some(path => path.split('.')[0] === group))) {
-    throw new Error('模型返回的路线筛选不正确，未保存超额子树；请继续当前任务');
+    throw new ModelResponseError('模型返回的路线筛选不正确，未保存超额子树；请继续当前任务', 'invalid_selection');
   }
   const selected = new Set(paths);
   function keep(nodes, prefix = '') {
@@ -158,7 +158,10 @@ function deferMixedOutcomes(branches) {
   });
 }
 
-class ModelResponseError extends Error {
+// Only locally constructed model errors may be shown to users or used in retry prompts.
+class ModelError extends Error {}
+
+class ModelResponseError extends ModelError {
   constructor(message, code) {
     super(message);
     this.name = 'ModelResponseError';
@@ -224,7 +227,7 @@ async function requestModel({ fetchImpl, baseUrl, apiKey, model, prompt, input, 
     });
     if (!upstream.ok) {
       const status = upstream.status;
-      throw new Error(status === 401 || status === 403 ? '模型接口拒绝了密钥或访问权限'
+      throw new ModelError(status === 401 || status === 403 ? '模型接口拒绝了密钥或访问权限'
         : status === 429 ? '模型接口请求过于频繁或额度不足'
           : status >= 500 ? `模型服务暂时不可用（HTTP ${status}）` : `模型接口返回 HTTP ${status}`);
     }
@@ -268,10 +271,28 @@ async function readBody(req) {
   return JSON.parse(body);
 }
 
+function personalModelConfig(req, input) {
+  const apiKey = req.headers['x-user-api-key'];
+  const model = input?.modelConfig?.model;
+  const baseUrl = input?.modelConfig?.baseUrl;
+  let url;
+  try {
+    if (typeof baseUrl !== 'string' || baseUrl.length > 2048) throw new Error();
+    url = new URL(baseUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
+        /\/chat\/completions\/?$/.test(url.pathname)) throw new Error();
+    assertPublicModelUrl(url);
+  } catch {
+    throw new TrialError(400, '请输入有效的 HTTPS 模型接口根地址，不含 /chat/completions、账号密码或查询参数');
+  }
+  if (typeof model !== 'string' || !model.trim() || model.length > 200 ||
+      typeof apiKey !== 'string' || !apiKey.trim() || apiKey.length > 2048) {
+    throw new TrialError(400, '请先配置有效的模型名称和 API Key');
+  }
+  return { apiKey, model, url };
+}
+
 export function createServer({
-  baseUrl = process.env.AI_BASE_URL,
-  defaultModel = process.env.AI_MODEL,
-  storedApiKey = process.env.AI_API_KEY,
   allowedOrigin = process.env.ALLOWED_ORIGIN || 'http://localhost:8000',
   fetchImpl = modelFetch,
   serveWeb = false,
@@ -280,21 +301,22 @@ export function createServer({
   return http.createServer(async (req, res) => {
     const origin = req.headers.origin;
     const corsOrigin = origin === allowedOrigin ? origin : undefined;
-    if (serveWeb && req.method === 'GET' && ['/', '/test-page.mjs', '/api-config.mjs', '/generation-flow.mjs', '/map-layout.mjs', '/lake.css', '/visual/water-surface.mjs', '/visual/light-beams.mjs', '/visual/water-surface.css', '/visual/light-beams.css', '/visual/node-ripples.css', '/visual/memory-star-ui.css', '/assets/lake-horizon.jpg', '/assets/lake-overhead.jpg', '/assets/lake-overhead-8k.jpg', '/assets/memory-star-map-8k.jpg', '/assets/paper-ball.svg', '/assets/what-if-logo.svg'].includes(req.url)) {
+    if (serveWeb && req.method === 'GET' && ['/', '/procedural-nebula.html', '/procedural-nebula.mjs', '/example-story.mjs', '/test-page.mjs', '/api-config.mjs', '/generation-flow.mjs', '/map-layout.mjs', '/lake.css', '/home.css', '/visual/water-surface.mjs', '/visual/light-beams.mjs', '/visual/water-surface.css', '/visual/light-beams.css', '/visual/node-ripples.css', '/visual/memory-star-ui.css', '/assets/lake-horizon.jpg', '/assets/lake-overhead.jpg', '/assets/lake-overhead-8k.jpg', '/assets/memory-star-map-8k.jpg', '/assets/home-nebula.png', '/assets/paper-ball.svg', '/assets/what-if-logo.svg'].includes(req.url)) {
       const path = req.url === '/' ? '../web/index.html' : `../web${req.url}`;
       const body = await readFile(new URL(path, import.meta.url));
       res.writeHead(200, {
-        'Content-Type': req.url === '/' ? 'text/html; charset=utf-8'
+        'Content-Type': req.url === '/' || req.url.endsWith('.html') ? 'text/html; charset=utf-8'
           : req.url.endsWith('.css') ? 'text/css; charset=utf-8'
-            : req.url.endsWith('.jpg') ? 'image/jpeg'
-              : req.url.endsWith('.svg') ? 'image/svg+xml' : 'text/javascript; charset=utf-8',
+            : req.url.endsWith('.png') ? 'image/png'
+              : req.url.endsWith('.jpg') ? 'image/jpeg'
+                : req.url.endsWith('.svg') ? 'image/svg+xml' : 'text/javascript; charset=utf-8',
         'Cache-Control': 'no-store',
       });
       return res.end(body);
     }
     if (req.url === '/config' && req.method === 'GET') {
       if (origin && !corsOrigin) return send(res, 403, { error: '来源不允许' });
-      return send(res, 200, { model: defaultModel || '', ready: !!(baseUrl && defaultModel && storedApiKey), trial: !!trialStore }, corsOrigin);
+      return send(res, 200, { trial: !!trialStore, freeLight: false }, corsOrigin);
     }
     if (req.method === 'OPTIONS') {
       if ((!['/prepare', '/generate'].includes(req.url) && !req.url?.startsWith('/trial/')) || !corsOrigin) {
@@ -325,7 +347,13 @@ export function createServer({
         }
         if (req.url === '/trial/stories' && req.method === 'POST') {
           const body = await readBody(req);
-          return send(res, 201, { story: await trialStore.createStory(token, body || {}) }, corsOrigin);
+          // The published Pages client sends credentials starting at /prepare.
+          const legacy = body?.funding === 'own' && body.modelConfig === undefined &&
+            req.headers['x-user-api-key'] === undefined;
+          if (!legacy) personalModelConfig(req, body);
+          const story = await trialStore.createStory(token, body || {});
+          if (legacy) story.funding = 'own';
+          return send(res, 201, { story }, corsOrigin);
         }
         if (parts.length === 4 && parts[2] === 'stories' && req.method === 'GET') {
           return send(res, 200, { story: await trialStore.getStory(token, parts[3]) }, corsOrigin);
@@ -353,11 +381,14 @@ export function createServer({
     const token = req.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
     const trialRequest = trialStore ? input : null;
     let claim;
-    const { apiKey, model } = input || {};
-    let effectiveApiKey = trialStore ? storedApiKey : storedApiKey || apiKey;
-    let effectiveModel = trialStore ? defaultModel : defaultModel || model;
-    let effectiveBaseUrl = baseUrl;
-    let parsedBaseUrl;
+    let config;
+    try {
+      config = personalModelConfig(req, input);
+    } catch (error) {
+      return send(res, error instanceof TrialError ? error.status : 503,
+        { error: error instanceof TrialError ? error.message : '服务暂时不可用，请稍后重试' }, corsOrigin);
+    }
+    const { apiKey: effectiveApiKey, model: effectiveModel, url: parsedBaseUrl } = config;
     if (trialStore) {
       try {
         if (typeof input?.storyId !== 'string') throw new TrialError(400, '缺少故事编号');
@@ -366,18 +397,6 @@ export function createServer({
           : await trialStore.claimExpand(token, input.storyId, input.branchId, input.levels);
         if (claim.existing) return send(res, 200,
           req.url === '/prepare' ? { frame: claim.existing } : { branches: claim.existing }, corsOrigin);
-        if (claim.funding === 'own') {
-          effectiveApiKey = req.headers['x-user-api-key'];
-          if (input.modelConfig !== undefined) {
-            effectiveBaseUrl = input.modelConfig?.baseUrl;
-            effectiveModel = input.modelConfig?.model;
-          }
-        }
-        if (typeof effectiveApiKey !== 'string' || !effectiveApiKey.trim() || effectiveApiKey.length > 2048) {
-          if (req.url === '/prepare') await trialStore.releasePrepare(token, input.storyId, claim.claim);
-          else await trialStore.releaseExpand(token, input.storyId, input.branchId, claim.claim);
-          throw new TrialError(400, claim.funding === 'own' ? '请先配置有效的个人 API Key' : '本机模型尚未配置');
-        }
         if (req.url === '/prepare') {
           input = { scenario: input.scenario, context: input.context };
         } else {
@@ -391,19 +410,6 @@ export function createServer({
     }
 
     try {
-      try {
-        if (typeof effectiveBaseUrl !== 'string' || effectiveBaseUrl.length > 2048) throw new Error();
-        parsedBaseUrl = new URL(effectiveBaseUrl);
-        if (parsedBaseUrl.protocol !== 'https:' || parsedBaseUrl.username || parsedBaseUrl.password ||
-            parsedBaseUrl.search || parsedBaseUrl.hash || /\/chat\/completions\/?$/.test(parsedBaseUrl.pathname)) throw new Error();
-        assertPublicModelUrl(parsedBaseUrl);
-      } catch {
-        throw new TrialError(400, '请输入有效的 HTTPS 模型接口根地址，不含 /chat/completions、账号密码或查询参数');
-      }
-      if (typeof effectiveModel !== 'string' || !effectiveModel.trim() || effectiveModel.length > 200 ||
-          typeof effectiveApiKey !== 'string' || !effectiveApiKey.trim()) {
-        throw new TrialError(400, claim?.funding === 'own' ? '请先配置有效的模型名称和 API Key' : '本机模型尚未配置');
-      }
       if (req.url === '/prepare') {
         const { scenario, context = '' } = input || {};
         if (typeof scenario !== 'string' || !scenario.trim() || scenario.length > 2000 ||
@@ -425,13 +431,13 @@ export function createServer({
               fetchImpl, baseUrl: parsedBaseUrl, apiKey: effectiveApiKey, model: effectiveModel,
               prompt: STRUCTURE_PROMPT + (repairMessage ? `\n\n上一次回复格式不正确：${repairMessage}。请重新返回完整 JSON 对象。` : ''),
               input: { scenario, narrative: context }, temperature: 0.1, retryJson: false,
-              beforeRequest: trialStore ? () => trialStore.consumeModelCall(token, trialRequest.storyId,
+              beforeRequest: trialStore ? () => trialStore.touchClaim(token, trialRequest.storyId,
                 undefined, claim.claim) : undefined,
             });
             frame = normalizeFrame({ ...parsed, premise: scenario.trim() });
             break;
           } catch (error) {
-            if (attempt || !(error instanceof ModelResponseError || error.message === '故事脉络格式不正确')) throw error;
+            if (attempt || !(error instanceof ModelResponseError)) throw error;
             repairMessage = error.message;
           }
         }
@@ -495,7 +501,7 @@ export function createServer({
                     input: { storyFrame, ancestorPath: legacyPath, branchState, currentEvent,
                       routes, keepCount: task.maxLeaves, requiredRootGroups: requiredGroups },
                     temperature: 0.1, maxOutputTokens: 2048, timeoutMs: 90000, retryJson: false, retryTruncated: false,
-                    beforeRequest: trialStore ? () => trialStore.consumeModelCall(token, trialRequest.storyId,
+                    beforeRequest: trialStore ? () => trialStore.touchClaim(token, trialRequest.storyId,
                       trialRequest.branchId, claim.claim) : undefined,
                     responseSchema: effectiveModel === 'qwen3.8-flash' ? {
                       type: 'object', additionalProperties: false, required: ['keepLeafPaths'],
@@ -506,8 +512,7 @@ export function createServer({
                   parsed = { branches: retainRoutes(selectionCandidate, selection, task.maxLeaves, routes, requiredGroups) };
                   break;
                 } catch (error) {
-                  if (selectionAttempt || !(error instanceof ModelResponseError ||
-                      /路线筛选不正确/.test(error.message || ''))) throw error;
+                  if (selectionAttempt || !(error instanceof ModelResponseError)) throw error;
                 }
               }
             } else parsed = await requestModel({
@@ -523,7 +528,7 @@ export function createServer({
                 ...(previousBranches ? { previousBranches } : {}),
               },
               temperature: 0.3,
-              beforeRequest: trialStore ? () => trialStore.consumeModelCall(token, trialRequest.storyId,
+              beforeRequest: trialStore ? () => trialStore.touchClaim(token, trialRequest.storyId,
                 trialRequest.branchId, claim.claim) : undefined,
               responseSchema: effectiveModel === 'qwen3.8-flash'
                 ? branchResponseSchema(requestedLevels, limits.children) : undefined,
@@ -532,7 +537,7 @@ export function createServer({
               retryTruncated: !staged && requestedLevels === 1, retryJson: !staged,
             });
             if (exceedsBranchLimit(parsed?.branches, limits.children)) {
-              const error = new Error(`模型返回的子分支超过 ${limits.children} 个上限`);
+              const error = new ModelResponseError(`模型返回的子分支超过 ${limits.children} 个上限`, 'branch_limit');
               if (attempt === 0) {
                 previousBranches = parsed.branches;
                 repairPrompt = `${REPAIR_PROMPT}\n具体问题：${error.message}`;
@@ -543,13 +548,13 @@ export function createServer({
             let branches;
             try {
               if (staged && (!parsed || Object.keys(parsed).length !== 1 || !Object.hasOwn(parsed, 'branches'))) {
-                throw new Error('模型返回的分支格式不正确：顶层只能包含 branches');
+                throw new ModelResponseError('模型返回的分支格式不正确：顶层只能包含 branches', 'invalid_branch');
               }
               // Validate all content before asking the model to choose among valid complete routes.
               branches = normalizeBranches(parsed?.branches, requestedLevels, task
                 ? { ...batchLimits, leaves: Infinity, nodes: CONVERGENCE_NODES } : batchLimits);
             } catch (error) {
-              if (attempt === 0) {
+              if (attempt === 0 && error instanceof ModelError) {
                 repairPrompt = `${FORMAT_REPAIR_PROMPT}\n具体问题：${error.message}`;
                 previousBranches = parsed?.branches;
                 continue;
@@ -563,7 +568,7 @@ export function createServer({
                 continue;
               }
               if (!staged && requestedLevels === 1) branches = deferMixedOutcomes(branches);
-              if (hasMixedOutcome(branches)) throw new Error('模型返回的分支把不同结局写在一起');
+              if (hasMixedOutcome(branches)) throw new ModelError('模型返回的分支把不同结局写在一起');
             }
             if (task && leafRoutes(branches).length > task.maxLeaves && attempt === 0) {
               selectionCandidate = branches;
@@ -575,12 +580,10 @@ export function createServer({
               : branches;
             return send(res, 200, { branches: saved }, corsOrigin);
           } catch (error) {
-            if (error instanceof TrialError || !(error instanceof ModelResponseError ||
-                error.name === 'TimeoutError' || error.name === 'AbortError' ||
-                /^模型返回的(?:分支|子分支)/.test(error.message || ''))) throw error;
+            if (!(error instanceof ModelResponseError) && error.name !== 'TimeoutError' && error.name !== 'AbortError') throw error;
             lastError = error;
             if (staged && attempt === 0) {
-              repairPrompt = `${FORMAT_REPAIR_PROMPT}\n具体问题：${error.message}。仍须一次输出完整子树，不得降为单层。`;
+              repairPrompt = `${FORMAT_REPAIR_PROMPT}\n具体问题：${error instanceof ModelError ? error.message : '请求超时'}。仍须一次输出完整子树，不得降为单层。`;
               continue;
             }
             break;
@@ -595,11 +598,14 @@ export function createServer({
           else await trialStore.releaseExpand(token, trialRequest.storyId, trialRequest.branchId, claim.claim);
         } catch {}
       }
-      console.warn('模型请求失败：', error.name, error.message, error.cause?.code || '');
-      const message = error.name === 'TimeoutError' || error.name === 'AbortError'
+      const timeout = error.name === 'TimeoutError' || error.name === 'AbortError';
+      const category = timeout ? 'timeout' : error instanceof TrialError ? 'trial'
+        : error instanceof ModelError ? 'model' : error instanceof TypeError ? 'network' : 'unknown';
+      console.warn('模型请求失败：', req.url === '/prepare' ? 'prepare' : 'generate', category);
+      const message = timeout
         ? '等待模型回复超时，已有进度已保留，请继续当前任务'
         : error instanceof TypeError ? '无法连接模型接口，请检查网络后重试'
-          : /^(模型|故事脉络)/.test(error.message || '') ? error.message
+          : error instanceof ModelError ? error.message
             : '模型请求失败，请稍后重试';
       return send(res, error instanceof TrialError ? error.status : 502,
         { error: error instanceof TrialError ? error.message : message }, corsOrigin);
@@ -611,12 +617,6 @@ if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).
   if (!process.env.TABLESTORE_TABLE) {
     throw new Error('公开接口需要配置共享的 TABLESTORE_TABLE');
   }
-  const freeEnabled = process.env.SITE_FREE_ENABLED === 'true';
-  const baseUrl = process.env.AI_BASE_URL;
-  if (freeEnabled && (!baseUrl || new URL(baseUrl).protocol !== 'https:' ||
-      !process.env.AI_MODEL || !process.env.AI_API_KEY)) {
-    throw new Error('启用免费体验前，必须配置 HTTPS AI_BASE_URL、AI_MODEL 和 AI_API_KEY');
-  }
   const port = Number(process.env.CAPort || process.env.PORT || 9000);
   const stateBackend = createTablestoreState({
     endpoint: process.env.TABLESTORE_ENDPOINT,
@@ -624,9 +624,8 @@ if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).
     table: process.env.TABLESTORE_TABLE,
   });
   await stateBackend.load();
-  const trialStore = createTrialStore(null, { stateBackend,
-    limits: freeEnabled ? {} : { guestStoriesPerDay: 0, siteStoriesPerDay: 0, siteModelCallsPerDay: 0 } });
-  createServer({ trialStore, storedApiKey: freeEnabled ? process.env.AI_API_KEY : null })
+  const trialStore = createTrialStore(null, { stateBackend });
+  createServer({ trialStore })
     .listen(port, '0.0.0.0', () => {
     console.log(`What_if API listening on ${port}`);
   });

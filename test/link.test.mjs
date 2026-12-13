@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { createServer } from '../backend/server.mjs';
 import { createTrialStore } from '../backend/trial-store.mjs';
 import { apiUrl } from '../web/api-config.mjs';
@@ -12,6 +13,21 @@ const frame = {
   motives: ['我想表达歉意'],
   unknowns: ['对方是否愿意沟通'],
 };
+const rawFetch = globalThis.fetch;
+const modelConfigs = new Map();
+async function fetch(url, options = {}) {
+  const address = new URL(url);
+  const config = modelConfigs.get(address.origin);
+  if (config && ['/prepare', '/generate'].includes(address.pathname) && options.method === 'POST') {
+    let body = options.body;
+    try {
+      const parsed = JSON.parse(body);
+      body = JSON.stringify({ ...parsed, modelConfig: parsed.modelConfig ?? config.modelConfig });
+    } catch {}
+    options = { ...options, body, headers: { 'X-User-Api-Key': config.key, ...options.headers } };
+  }
+  return rawFetch(url, options);
+}
 
 function modelResponse(value) {
   return new Response(JSON.stringify({
@@ -20,11 +36,16 @@ function modelResponse(value) {
 }
 
 async function startServer(options, t) {
-  const server = createServer({ baseUrl: 'https://mock.example/v1', ...options });
+  const { personalModel, personalKey, ...serverOptions } = options;
+  const server = createServer(serverOptions);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => server.close());
-  return `http://127.0.0.1:${server.address().port}`;
+  const url = `http://127.0.0.1:${server.address().port}`;
+  modelConfigs.set(url, { modelConfig: { baseUrl: 'https://mock.example/v1', model: personalModel || 'mock-model' },
+    key: personalKey || 'test-only' });
+  t.after(() => modelConfigs.delete(url));
+  return url;
 }
 
 test('visual artwork and styles are served with their browser content types', async t => {
@@ -57,7 +78,7 @@ test('static page can address a separate API origin and the API permits only its
   assert.equal(apiUrl('/config', 'https://api.example.com/'), 'https://api.example.com/config');
   const pageOrigin = 'https://example.github.io';
   const url = await startServer({
-    defaultModel: 'mock-model', storedApiKey: 'server-secret', allowedOrigin: pageOrigin,
+    personalModel: 'mock-model', personalKey: 'personal-secret', allowedOrigin: pageOrigin,
     trialStore: createTrialStore(),
   }, t);
   const config = await fetch(`${url}/config`, { headers: { Origin: pageOrigin } });
@@ -79,6 +100,37 @@ test('static page can address a separate API origin and the API permits only its
   assert.equal((await fetch(`${url}/config`, { headers: { Origin: 'https://wrong.example' } })).status, 403);
 });
 
+test('the page limits scripts and API destinations and discards legacy session keys', async t => {
+  const url = await startServer({ serveWeb: true }, t);
+  const html = await (await fetch(url)).text();
+  const policy = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/)?.[1];
+  assert.ok(policy);
+  assert.match(policy, /default-src 'none';/);
+  assert.match(policy, /connect-src 'self';/);
+  assert.match(policy, /form-action 'none'/);
+  const inline = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const hash = createHash('sha256').update(inline).digest('base64');
+  assert.equal(policy.match(/script-src [^;]+/)[0], `script-src 'self' 'sha256-${hash}'`);
+  const script = await (await fetch(url + '/test-page.mjs')).text();
+  assert.match(script, /sessionStorage\.removeItem\('what-if-own-api-key'\)/);
+  assert.doesNotMatch(script, /keyInput\.value = ownApiKey|Storage\.setItem\((?:OWN_KEY|['"]what-if-own-api-key['"])/);
+});
+
+test('model errors cannot copy raw exception details into logs or responses', async t => {
+  const key = 'fake-personal-secret';
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const url = await startServer({ personalKey: key, fetchImpl: async () => {
+    throw Object.assign(new Error('模型请求失败 ' + key), { name: key, cause: { code: key } });
+  } }, t);
+  const response = await fetch(url + '/prepare', {
+    method: 'POST', body: JSON.stringify({ scenario: frame.premise, context: '模拟故事' }),
+  });
+  assert.equal(response.status, 502);
+  assert.equal(warnings.mock.callCount(), 1);
+  assert.ok(!JSON.stringify(warnings.mock.calls[0].arguments).includes(key));
+  assert.ok(!(await response.text()).includes(key));
+});
+
 test('opening form asks for the real story before the counterfactual', async t => {
   const url = await startServer({ serveWeb: true }, t);
   const html = await (await fetch(`${url}/`)).text();
@@ -87,18 +139,18 @@ test('opening form asks for the real story before the counterfactual', async t =
   assert.ok(context >= 0 && scenario > context);
   assert.match(html, /name="context"[^>]*required/);
   assert.match(html, /name="scenario"[^>]*required/);
-  assert.match(html, /<span>01<\/span>[\s\S]*说出你的故事/);
+  assert.match(html, /<span>01<\/span>[\s\S]*<h2 id="context-title">你的故事<\/h2>/);
   assert.match(html, /<span>02<\/span>[\s\S]*如果……/);
   assert.match(html, /id="star-flight"/);
   assert.match(html, /<img class="brand-logo" src="\.\/assets\/what-if-logo\.svg" alt="What_if">/);
   assert.doesNotMatch(html, /id="paper-flight"/);
 });
 
-test('long story is structured once and the saved key stays on the server', async t => {
+test('long story is structured once with the supplied personal key', async t => {
   const secret = 'stored-test-secret';
   let seen;
   const url = await startServer({
-    defaultModel: 'qwen3.8-flash', storedApiKey: secret, serveWeb: true,
+    personalModel: 'qwen3.8-flash', personalKey: secret, serveWeb: true,
     fetchImpl: async (_url, options) => {
       seen = options;
       return modelResponse({ ...frame, premise: '模型擅自增加了一个结果' });
@@ -127,7 +179,7 @@ test('long story is structured once and the saved key stays on the server', asyn
 test('a short hypothesis needs no extra model call for structure', async t => {
   let calls = 0;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => { calls++; throw new Error('unexpected'); },
   }, t);
   const response = await fetch(`${url}/prepare`, {
@@ -143,7 +195,7 @@ test('a short hypothesis needs no extra model call for structure', async t => {
 test('invalid story frame is regenerated once before continuing', async t => {
   const requests = [];
   const url = await startServer({
-    defaultModel: 'qwen3.8-flash', storedApiKey: 'test-only',
+    personalModel: 'qwen3.8-flash', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       requests.push(JSON.parse(options.body));
       return modelResponse(requests.length === 1 ? { ...frame, facts: 'wrong shape' } : frame);
@@ -161,7 +213,7 @@ test('invalid story frame is regenerated once before continuing', async t => {
 test('invalid model envelope is retried once and exhausted without extra calls', async t => {
   let calls = 0;
   const url = await startServer({
-    defaultModel: 'qwen3.8-flash', storedApiKey: 'test-only',
+    personalModel: 'qwen3.8-flash', personalKey: 'test-only',
     fetchImpl: async () => { calls++; return new Response('not json'); },
   }, t);
   const response = await fetch(`${url}/prepare`, { method: 'POST', body: JSON.stringify({
@@ -175,7 +227,7 @@ test('invalid model envelope is retried once and exhausted without extra calls',
 test('continuation sends the story frame and only the selected branch memory', async t => {
   let seen;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       seen = JSON.parse(options.body);
       return modelResponse({ branches: [
@@ -220,7 +272,7 @@ test('four-level subtree needs memory on every open leaf and obeys depth', async
     ] },
   ] };
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => modelResponse(subtree),
   }, t);
   const base = { frame, depth: 0 };
@@ -237,7 +289,7 @@ test('four-level subtree needs memory on every open leaf and obeys depth', async
 test('generation prompt specifies the exact branch JSON contract', async t => {
   let prompt;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       prompt = JSON.parse(options.body).messages[0].content;
       return modelResponse({ branches: [] });
@@ -261,7 +313,7 @@ test('generation prompt specifies the exact branch JSON contract', async t => {
 test('an invalid open leaf is repaired at the same level with a specific instruction', async t => {
   const seen = [];
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       const request = JSON.parse(options.body);
       seen.push(request);
@@ -285,7 +337,7 @@ test('an invalid open leaf is repaired at the same level with a specific instruc
 
 test('repeated invalid output reports the node path and missing field', async t => {
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => modelResponse({ branches: [{
       title: '继续沟通', story: '双方继续交谈。', terminal: false, children: [],
     }] }),
@@ -299,7 +351,7 @@ test('repeated invalid output reports the node path and missing field', async t 
 
 test('a JSON null reply is reported as a branch format error', async t => {
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => modelResponse(null),
   }, t);
   const response = await fetch(`${url}/generate`, {
@@ -312,7 +364,7 @@ test('a JSON null reply is reported as a branch format error', async t => {
 test('a story cut off mid-sentence is regenerated before it is saved', async t => {
   const seen = [];
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       const request = JSON.parse(options.body);
       seen.push(request);
@@ -336,7 +388,7 @@ test('a story cut off mid-sentence is regenerated before it is saved', async t =
 test('a complete story without final punctuation is saved with a full stop', async t => {
   let calls = 0;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => {
       calls++;
       return modelResponse({ branches: [{
@@ -356,7 +408,7 @@ test('a complete story without final punctuation is saved with a full stop', asy
 test('invalid requests and rejected origins never reach the model', async t => {
   let calls = 0;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only', allowedOrigin: 'http://localhost:8000',
+    personalModel: 'stored-model', personalKey: 'test-only', allowedOrigin: 'http://localhost:8000',
     fetchImpl: async () => { calls++; throw new Error('unexpected'); },
   }, t);
   const preflight = await fetch(`${url}/prepare`, {
@@ -397,7 +449,7 @@ test('invalid requests and rejected origins never reach the model', async t => {
 test('each mode sends its depth and per-parent branching limit to the model', async t => {
   const seen = [];
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       seen.push(JSON.parse(JSON.parse(options.body).messages[1].content));
       return modelResponse({ branches: [] });
@@ -422,7 +474,7 @@ test('light mode repairs three siblings and still rejects an unresolved excess',
   const branch = index => ({ title: `方向${index}`, story: `形成方向${index}。`, terminal: true, children: [] });
   let calls = 0;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       calls++;
       const input = JSON.parse(JSON.parse(options.body).messages[1].content);
@@ -436,7 +488,7 @@ test('light mode repairs three siblings and still rejects an unresolved excess',
   assert.equal((await repaired.json()).branches.length, 2);
   assert.equal(calls, 2);
   const rejected = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => modelResponse({ branches: [branch(1), branch(2), branch(3)] }),
   }, t);
   const excess = await fetch(`${rejected}/generate`, { method: 'POST', body });
@@ -447,7 +499,7 @@ test('deep mode accepts five siblings but rejects six', async t => {
   const branch = index => ({ title: `方向${index}`, story: `形成方向${index}。`, terminal: true, children: [] });
   let count = 5;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => modelResponse({ branches: Array.from({ length: count }, (_, index) => branch(index + 1)) }),
   }, t);
   const body = JSON.stringify({ frame, mode: 'deep', targetDepth: 15, levels: 1 });
@@ -463,7 +515,7 @@ test('light mode also enforces the limit inside a generated subtree', async t =>
   let calls = 0;
   const child = index => ({ title: `后续${index}`, story: `形成后续${index}。`, terminal: true, children: [] });
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => {
       calls++;
       return modelResponse({ branches: [{
@@ -482,7 +534,7 @@ test('light mode also enforces the limit inside a generated subtree', async t =>
 
 test('an empty continuation naturally ends the current branch', async t => {
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => modelResponse({ branches: [] }),
   }, t);
   const response = await fetch(`${url}/generate`, {
@@ -494,7 +546,7 @@ test('an empty continuation naturally ends the current branch', async t => {
 
 test('different paths with the same ending both remain in the tree', async t => {
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => modelResponse({ branches: [
       { title: '直接道歉', story: '两人谈过后决定各自向前。', terminal: true, children: [] },
       { title: '先冷静再道歉', story: '经过一段时间的沟通，两人也决定各自向前。', terminal: true, children: [] },
@@ -512,7 +564,7 @@ test('different paths with the same ending both remain in the tree', async t => 
 test('a mixed terminal outcome is revised before reaching the story tree', async t => {
   let calls = 0;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       calls++;
       const input = JSON.parse(JSON.parse(options.body).messages[1].content);
@@ -531,7 +583,7 @@ test('a mixed terminal outcome is revised before reaching the story tree', async
 test('equivalent causes joined by 或 are accepted as one shared outcome', async t => {
   let calls = 0;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => {
       calls++;
       return modelResponse({ branches: [
@@ -551,7 +603,7 @@ test('a repeatedly mixed outcome becomes a resumable open branch instead of abor
     { title: '复合或分开', story: '双方可能复合，也可能彻底分开。', terminal: true, children: [] },
   ] };
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => { calls++; return modelResponse(mixed); },
   }, t);
   const response = await fetch(`${url}/generate`, { method: 'POST', body: JSON.stringify({ frame, levels: 1 }) });
@@ -566,7 +618,7 @@ test('a repeatedly mixed outcome becomes a resumable open branch instead of abor
 test('timed-out multi-level generation retries the same branch at one level', async t => {
   const requestedLevels = [];
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       const input = JSON.parse(JSON.parse(options.body).messages[1].content);
       requestedLevels.push(input.requestedLevels);
@@ -593,7 +645,7 @@ test('timed-out multi-level generation retries the same branch at one level', as
 test('rate limiting is reported without an automatic retry', async t => {
   let calls = 0;
   const url = await startServer({
-    defaultModel: 'stored-model', storedApiKey: 'test-only',
+    personalModel: 'stored-model', personalKey: 'test-only',
     fetchImpl: async () => { calls++; return new Response('', { status: 429 }); },
   }, t);
   const response = await fetch(`${url}/generate`, {
@@ -607,7 +659,7 @@ test('rate limiting is reported without an automatic retry', async t => {
 test('model JSON wrapped in explanation and a code fence is accepted', async t => {
   let calls = 0;
   const url = await startServer({
-    defaultModel: 'qwen3.8-flash', storedApiKey: 'test-only',
+    personalModel: 'qwen3.8-flash', personalKey: 'test-only',
     fetchImpl: async () => {
       calls++;
       return new Response(JSON.stringify({ choices: [{ message: {
@@ -627,7 +679,7 @@ test('malformed model JSON is retried once with a stricter format instruction', 
   let calls = 0;
   let secondPrompt = '';
   const url = await startServer({
-    defaultModel: 'qwen3.8-flash', storedApiKey: 'test-only',
+    personalModel: 'qwen3.8-flash', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       calls++;
       secondPrompt = JSON.parse(options.body).messages[0].content;
@@ -648,7 +700,7 @@ test('malformed model JSON is retried once with a stricter format instruction', 
 test('convergence uses phase-specific prompts, schema and larger model budgets', async t => {
   const seen = [];
   const url = await startServer({
-    defaultModel: 'qwen3.8-flash', storedApiKey: 'test-only',
+    personalModel: 'qwen3.8-flash', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       seen.push(JSON.parse(options.body));
       return modelResponse({ branches: [] });
@@ -689,7 +741,7 @@ test('exploration cannot cross the phase boundary', async t => {
   let calls = 0;
   let prompt;
   const url = await startServer({
-    defaultModel: 'mock-model', storedApiKey: 'test-only',
+    personalModel: 'mock-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       calls++;
       prompt = JSON.parse(options.body).messages[0].content;
@@ -714,7 +766,7 @@ test('exploration cannot cross the phase boundary', async t => {
 test('late generation falls back from full remainder to two and one levels', async t => {
   const levelsSeen = [];
   const url = await startServer({
-    defaultModel: 'mock-model', storedApiKey: 'test-only',
+    personalModel: 'mock-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       const levels = JSON.parse(JSON.parse(options.body).messages[1].content).requestedLevels;
       levelsSeen.push(levels);
@@ -739,7 +791,7 @@ test('late generation falls back from full remainder to two and one levels', asy
 test('truncated late JSON skips another full-size request and retries two levels', async t => {
   const levelsSeen = [];
   const url = await startServer({
-    defaultModel: 'qwen3.8-flash', storedApiKey: 'test-only',
+    personalModel: 'qwen3.8-flash', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       const levels = JSON.parse(JSON.parse(options.body).messages[1].content).requestedLevels;
       levelsSeen.push(levels);
@@ -771,7 +823,7 @@ test('late subtree over 96 nodes is rejected before a smaller batch is saved', a
   }
   const levelsSeen = [];
   const url = await startServer({
-    defaultModel: 'mock-model', storedApiKey: 'test-only',
+    personalModel: 'mock-model', personalKey: 'test-only',
     fetchImpl: async (_url, options) => {
       const levels = JSON.parse(JSON.parse(options.body).messages[1].content).requestedLevels;
       levelsSeen.push(levels);

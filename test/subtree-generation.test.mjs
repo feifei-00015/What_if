@@ -16,8 +16,8 @@ const node = (title = '回应尚待明确', children = [], terminal = false) => 
 const envelope = value => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(value) }, finish_reason: 'stop' }] }));
 async function server(t, reply, store) {
   const requests = [];
-  const app = createServer({ baseUrl: 'https://mock.example/v1', defaultModel: 'qwen3.8-flash',
-    storedApiKey: 'mock-secret', trialStore: store,
+  const app = createServer({
+    trialStore: store,
     fetchImpl: async (_url, options) => {
       const body = JSON.parse(options.body);
       const input = JSON.parse(body.messages[1].content);
@@ -29,14 +29,33 @@ async function server(t, reply, store) {
   return { requests, async post(path, input, token) {
     if (path === '/generate' && input.storyId) input = { frame, branchState: '', legacyPath: [], ...input };
     const response = await fetch(`http://127.0.0.1:${app.address().port}${path}`, { method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify(input) });
+      headers: { 'Content-Type': 'application/json', 'X-User-Api-Key': 'mock-secret',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify({ ...input, modelConfig: { baseUrl: 'https://mock.example/v1', model: 'qwen3.8-flash' } }) });
     return { status: response.status, data: await response.json() };
   } };
 }
 const request = (mode = 'normal', stage = 1, depth = 0, generationStrategy = SUBTREE_STRATEGY) => ({
   frame, generationStrategy, stage, mode, depth,
   targetDepth: SUBTREE_MODES[mode].depth, levels: subtreeTask(mode, stage, generationStrategy).levels,
+});
+
+async function savedStore(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'what-if-stages-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'state.json');
+  return { file, store: createTrialStore(file) };
+}
+
+test('timeout details stay out of retry prompts', async t => {
+  const app = await server(t, (_, attempt) => {
+    if (attempt === 1) throw new DOMException('mock-secret', 'TimeoutError');
+    return envelope({ branches: [node('已结束', [], true)] });
+  });
+  const result = await app.post('/generate', request());
+  assert.equal(result.status, 200);
+  assert.equal(app.requests.length, 2);
+  assert.ok(!JSON.stringify(app.requests[1].body).includes('mock-secret'));
 });
 
 test('local subtree budgets yield mode depth envelopes without a global route quota', () => {
@@ -191,7 +210,7 @@ for (const kind of ['timeout', 'truncated', 'bad-json', 'extra-field', 'half-sen
   });
 }
 
-test('quota response is not retried, and invalid strategy never calls model', async t => {
+test('provider rate limit is not retried, and invalid strategy never calls model', async t => {
   const app = await server(t, () => new Response('', { status: 429 }));
   assert.equal((await app.post('/generate', { ...request(), stage: 4 })).status, 400);
   assert.equal(app.requests.length, 0);
@@ -199,21 +218,19 @@ test('quota response is not retried, and invalid strategy never calls model', as
   assert.equal(app.requests.length, 1);
 });
 
-test('trial enforces stage order, resumes atomic subtree commits and counts open endings complete once', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'what-if-stages-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = join(dir, 'store.json');
-  let store = createTrialStore(file);
+test('story state preserves stage order and retries failed subtrees after restart', async t => {
+  const { file, store } = await savedStore(t);
   const guest = await store.guest();
   const story = await store.createStory(guest.token, { scenario: '如果主动沟通', context: '我们吵架了',
     mode: 'normal', generationStrategy: SUBTREE_STRATEGY });
-  assert.equal(story.targetDepth, 10);
   const prepare = await store.claimPrepare(guest.token, story.id);
   await store.finishPrepare(guest.token, story.id, prepare.claim, frame);
   let invalid = false;
   const app = await server(t, input => envelope({ branches: invalid ? [{ ...node(), memory: '' }]
     : input.stage === 1 ? [node('A'), node('B')] : [node(`stage-${input.stage}`)] }), store);
-  const generate = (id, levels) => app.post('/generate', { storyId: story.id, branchId: id, levels, stage: 3 }, guest.token);
+  const generate = (id, levels) => app.post('/generate', {
+    storyId: story.id, branchId: id, levels,
+  }, guest.token);
   assert.equal((await generate(story.root.id, 1)).status, 400);
   const first = await generate(story.root.id, 3);
   assert.equal(first.status, 200);
@@ -225,97 +242,38 @@ test('trial enforces stage order, resumes atomic subtree commits and counts open
   assert.equal((await generate(next.data.branches[0].id, 4)).status, 409);
   invalid = true;
   assert.equal((await generate(b.id, 3)).status, 502);
-  store = createTrialStore(file);
-  let restored = await store.getStory(guest.token, story.id);
-  assert.equal(restored.root.children[1].children.length, 0);
-  assert.equal(restored.root.children[0].children.length, 1);
+  const restored = createTrialStore(file);
+  assert.equal((await restored.getStory(guest.token, story.id)).root.children[1].children.length, 0);
   invalid = false;
   assert.equal((await generate(b.id, 3)).status, 200);
-  restored = await store.getStory(guest.token, story.id);
-  for (const item of subtreeProgress(restored.root).pending) {
+  for (const item of subtreeProgress((await restored.getStory(guest.token, story.id)).root).pending) {
     assert.equal(item.stage, 3);
     assert.equal((await generate(item.node.id, 4)).status, 200);
   }
-  restored = await store.getStory(guest.token, story.id);
-  assert.equal(restored.status, 'complete');
-  assert.equal(subtreeProgress(restored.root).capped, 2);
-  assert.equal((await store.status(guest.token)).completedToday, 1);
-  const count = app.requests.length;
-  assert.equal((await generate(a.id, 3)).status, 409);
-  assert.equal(app.requests.length, count);
-  assert.equal((await store.status(guest.token)).completedToday, 1);
-  assert.equal((await store.status(guest.token)).remainingToday, 0);
+  assert.equal((await restored.getStory(guest.token, story.id)).status, 'complete');
 });
 
-test('persisted v1 trial resumes with its original budget and prompt after restart', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'what-if-v1-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = join(dir, 'store.json');
-  const store = createTrialStore(file);
+test('saved v1 story resumes with its original stage prompt after restart', async t => {
+  const { file, store } = await savedStore(t);
   const guest = await store.guest();
   const story = await store.createStory(guest.token, { scenario: '如果主动沟通', context: '我们吵架了',
     mode: 'normal', generationStrategy: PREVIOUS_SUBTREE_STRATEGY });
   const prepare = await store.claimPrepare(guest.token, story.id);
   await store.finishPrepare(guest.token, story.id, prepare.claim, frame);
   const firstApp = await server(t, () => envelope({ branches: [node()] }), store);
-  const first = await firstApp.post('/generate', { storyId: story.id, branchId: story.root.id, levels: 3 }, guest.token);
+  const first = await firstApp.post('/generate', {
+    storyId: story.id, branchId: story.root.id, levels: 3,
+  }, guest.token);
   assert.equal(first.status, 200);
-  const restoredStore = createTrialStore(file);
-  const app = await server(t, () => envelope({ branches: [node()] }), restoredStore);
+  const restored = createTrialStore(file);
+  const app = await server(t, () => envelope({ branches: [node()] }), restored);
   const next = await app.post('/generate', { storyId: story.id, branchId: first.data.branches[0].id,
     levels: 3, generationStrategy: SUBTREE_STRATEGY, stage: 3 }, guest.token);
   assert.equal(next.status, 200);
   assert.equal(app.requests[0].input.stage, 2);
   assert.equal(app.requests[0].input.maxLeaves, 5);
   assert.doesNotMatch(app.requests[0].body.messages[0].content, /【实际磨合】/);
-  const saved = await restoredStore.getStory(guest.token, story.id);
+  const saved = await restored.getStory(guest.token, story.id);
   assert.equal(saved.generationStrategy, PREVIOUS_SUBTREE_STRATEGY);
   assert.equal(saved.root.children[0].children[0].generationStage, 2);
-  assert.equal((await restoredStore.status(guest.token)).remainingToday, 0);
-});
-
-test('route selection commits only the validated tree and consumes model-call quota, not another story', async t => {
-  for (const budget of [1, 2]) {
-    const store = createTrialStore(null, { limits: { storyModelCalls: budget } });
-    const guest = await store.guest();
-    const story = await store.createStory(guest.token, { scenario: '如果及时沟通', context: '我们发生争执。',
-      mode: 'normal', generationStrategy: SUBTREE_STRATEGY });
-    const prepare = await store.claimPrepare(guest.token, story.id);
-    await store.finishPrepare(guest.token, story.id, prepare.claim, frame);
-    const app = await server(t, input => input.routes
-      ? envelope({ keepLeafPaths: [...input.routes.slice(0, input.keepCount - 1), input.routes.at(-1)].map(route => route.id) })
-      : envelope({ branches: overBudgetTree() }), store);
-    const result = await app.post('/generate', { storyId: story.id, branchId: story.root.id, levels: 3 }, guest.token);
-    const saved = await store.getStory(guest.token, story.id);
-    assert.equal((await store.status(guest.token)).remainingToday, 0);
-    assert.equal(saved.modelCalls, budget);
-    if (budget === 1) {
-      assert.equal(result.status, 429);
-      assert.equal(saved.root.children.length, 0);
-      assert.equal(app.requests.length, 1);
-    } else {
-      assert.equal(result.status, 200);
-      assert.equal(subtreeProgress(saved.root).pending.length, 8);
-      assert.ok(subtreeProgress(saved.root).pending.every(item => item.stage === 2));
-      assert.equal(saved.root.children.length, 3);
-      assert.equal(app.requests.length, 2);
-    }
-  }
-});
-
-test('route selection retry stops at the story call quota without saving a partial tree', async t => {
-  const store = createTrialStore(null, { limits: { storyModelCalls: 2 } });
-  const guest = await store.guest();
-  const story = await store.createStory(guest.token, { scenario: '如果及时沟通', context: '我们发生争执。',
-    mode: 'normal', generationStrategy: SUBTREE_STRATEGY });
-  const prepare = await store.claimPrepare(guest.token, story.id);
-  await store.finishPrepare(guest.token, story.id, prepare.claim, frame);
-  const app = await server(t, input => input.routes
-    ? envelope({ keepLeafPaths: [] }) : envelope({ branches: overBudgetTree() }), store);
-  const result = await app.post('/generate', { storyId: story.id, branchId: story.root.id, levels: 3 }, guest.token);
-  assert.equal(result.status, 429);
-  assert.equal(app.requests.length, 2);
-  const saved = await store.getStory(guest.token, story.id);
-  assert.equal(saved.modelCalls, 2);
-  assert.deepEqual(saved.root.children, []);
 });

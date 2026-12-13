@@ -33,6 +33,10 @@ jobs:
             const marker = \"export const API_ORIGIN = '';\";
             if (!source.includes(marker)) throw new Error('API origin marker is missing');
             writeFileSync(path, source.replace(marker, 'export const API_ORIGIN = ' + JSON.stringify(API_ORIGIN) + ';'));
+            const html = readFileSync('./web/index.html', 'utf8');
+            const policy = \"connect-src 'self';\";
+            if (!html.includes(policy)) throw new Error('Missing API connection policy');
+            writeFileSync('./web/index.html', html.replace(policy, 'connect-src ' + API_ORIGIN + ';'));
           "
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4

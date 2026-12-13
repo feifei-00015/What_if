@@ -39,7 +39,6 @@ body.is-transitioning #tree-scroll { animation: star-map-emerge 1.8s ease both; 
 body.is-intro .topbar { z-index: 13; background: linear-gradient(#031116c7, transparent); }
 body.is-intro .progress,
 body.is-intro .top-actions #clear,
-body.is-intro .bottom-bar .view-tools,
 body.is-intro #empty-note { display: none; }
 
 body.is-intro .drawer {
@@ -178,8 +177,7 @@ body.is-intro .bottom-bar #status { color: #849996; text-shadow: 0 2px 12px #020
 body.is-transitioning .drawer-panel > * { animation: star-ink-fade .42s ease-in both; }
 body.is-transitioning .progress,
 body.is-transitioning .top-actions,
-body.is-transitioning .drawer-handle,
-body.is-transitioning .view-tools { opacity: 0; pointer-events: none; }
+body.is-transitioning .drawer-handle { opacity: 0; pointer-events: none; }
 @keyframes star-ink-fade { to { opacity: 0; filter: blur(5px); transform: scale(.985); } }
 
 #star-flight {

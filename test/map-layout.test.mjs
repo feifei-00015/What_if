@@ -106,10 +106,10 @@ test('large branching trees reserve label space at minimum zoom', () => {
   assert.ok((first.at(-1).y - first[0].y) * .3 <= 450);
 });
 test('zoom keeps the world point under the cursor and clamps extremes', () => {
-  const view = { x: 130, y: -30, k: .7 };
+  const view = { x: 130, y: -30, k: .3 };
   const next = zoomAt(view, 1.4, 400, 300);
-  assert.equal((400 - view.x) / view.k, (400 - next.x) / next.k);
-  assert.equal((300 - view.y) / view.k, (300 - next.y) / next.k);
-  assert.equal(zoomAt(view, 100, 0, 0).k, 1);
+  assert.ok(Math.abs((400 - view.x) / view.k - (400 - next.x) / next.k) < 1e-9);
+  assert.ok(Math.abs((300 - view.y) / view.k - (300 - next.y) / next.k) < 1e-9);
+  assert.equal(zoomAt(view, 100, 0, 0).k, .7);
   assert.equal(zoomAt(view, 0, 0, 0).k, .3);
 });

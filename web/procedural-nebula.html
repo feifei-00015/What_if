@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>实时生成的星空 · What_if 独立预览</title>
+<style>
+:root{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#dbe5df;background:#08171c;font-synthesis:none}
+*{box-sizing:border-box}body{margin:0;min-height:100svh}button,select{font:inherit}button{cursor:pointer}button:disabled{cursor:default;opacity:.5}[hidden]{display:none!important}
+button:focus-visible,select:focus-visible{outline:2px solid #dfc78f;outline-offset:5px}
+.sky{position:fixed;inset:0;pointer-events:none;background:radial-gradient(ellipse at 26% 70%,#16292d,#091b24 55%,#06121a 100%)}.sky canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.glint{position:fixed;width:10px;height:10px;pointer-events:none;transform:translate(-50%,-50%);background:radial-gradient(circle,#fff8e5d9 0 8%,#d0ddd360 24%,transparent 70%);opacity:.16;animation:twinkle var(--duration) ease-in-out infinite alternate;animation-delay:var(--delay)}.paused .glint{animation-play-state:paused}
+@keyframes twinkle{from{opacity:.1;transform:translate(-50%,-50%) scale(.8)}to{opacity:.42;transform:translate(-50%,-50%) scale(1.15)}}
+.interface{position:relative;z-index:1;min-height:100svh;display:flex;flex-direction:column;padding:30px 38px;gap:30px;background:linear-gradient(180deg,#0512179e,transparent 34%,transparent 68%,#05121775);cursor:grab;touch-action:none}.dragging .interface{cursor:grabbing;user-select:none}.interface button,.interface a,.interface select,.interface details{touch-action:auto}
+header{display:flex;align-items:center;justify-content:space-between;gap:20px}.brand{font:26px Georgia,"Songti SC",serif;letter-spacing:-1px}.brand span{font:10px/1.5 sans-serif;color:#a4b6b5;letter-spacing:2px;margin-left:16px;vertical-align:middle}
+.actions{display:flex;align-items:center;gap:9px}.button{border:1px solid #b3c7bf38;border-radius:99px;background:#10212691;color:#d7e2da;padding:10px 17px;font-size:12px;backdrop-filter:blur(12px);text-decoration:none;white-space:nowrap}.button:hover{border-color:#ceb8848c;background:#203232a6}.button[aria-pressed="true"]{color:#f3d99b;border-color:#ceaf6c99}.button.primary{background:#d8bd80;color:#15262a;border-color:#e9d19d}
+.intro{margin-top:6vh;max-width:470px}.eyebrow{font-size:10px;letter-spacing:3px;color:#c4ad7d}h1{font:400 clamp(28px,4.2vw,52px)/1.45 Georgia,"Songti SC",serif;letter-spacing:.04em;margin:16px 0 14px;color:#f1ecdd}.intro p{font:13px/1.9 sans-serif;color:#a8bbb8;margin:0;max-width:350px}.live{display:flex;align-items:center;gap:9px;font-size:11px;letter-spacing:.04em;color:#b9cbc3;margin-top:24px}.live i{width:5px;height:5px;border-radius:50%;background:#a7c6b7;box-shadow:0 0 12px #bdd8c2}
+.bottom{position:absolute;bottom:30px;left:38px;right:38px;display:flex;flex-direction:row-reverse;justify-content:space-between;gap:24px;align-items:flex-end}.controls{width:315px;padding:22px 24px;border:1px solid #a1bbb43b;border-radius:18px;background:linear-gradient(140deg,#142a2eaf,#0b1b20b3);backdrop-filter:blur(18px);box-shadow:0 14px 60px #020e1626}.controls summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;color:#e1ddcf;font-size:13px}.controls summary::-webkit-details-marker{display:none}.controls summary small{font-size:10px;letter-spacing:1px;color:#829e9d}.controls summary::after{content:'＋';font-size:16px;color:#acbdb4}.controls[open] summary::after{content:'−'}.control-body{padding-top:22px}.selects{display:flex;gap:14px}.selects label{display:grid;gap:9px;flex:1;font-size:11px;color:#a5bbb5}select{width:100%;min-width:0;color:#dce4d8;background:#12292cc9;border:1px solid #8fa89d45;border-radius:7px;padding:8px 7px;font-size:12px}.hint{font-size:10px;line-height:1.8;color:#91aaa5;margin:18px 0 0}
+.telemetry{text-align:left;font-size:11px;color:#9db4b0;line-height:1.9;font-variant-numeric:tabular-nums;max-width:310px}.telemetry strong{font-size:25px;font-weight:300;color:#d7e1d2;margin-right:5px}.telemetry p{margin:7px 0 0}.metric-note{color:#8ca4a0;font-size:10px}
+.reading-mode .controls{visibility:hidden}.reading-card{position:fixed;z-index:2;left:50%;top:50%;transform:translate(-50%,-50%);width:min(370px,calc(100vw - 40px));padding:30px;border:1px solid #c6b38060;border-radius:20px 8px 20px 10px;background:linear-gradient(140deg,#15272bd9,#09171de3);backdrop-filter:blur(16px);box-shadow:0 24px 70px #0003}.reading-card small{font-size:10px;letter-spacing:2px;color:#ceb98a}.reading-card h2{font:400 24px/1.6 Georgia,"Songti SC",serif;color:#eadfc4;margin:14px 0}.reading-card p{font-size:13px;line-height:2;color:#bdcdc3;margin:0}.reading-card button{margin-top:21px}
+.quiet-mode .intro,.quiet-mode .bottom,.quiet-mode .brand{visibility:hidden}.quiet-mode .interface{background:none}.quiet-mode header{justify-content:flex-end}.quiet-mode #pause,.quiet-mode #reading{display:none}
+@media(max-width:700px){.interface{padding:22px 20px;gap:20px}.brand{font-size:23px}.brand span{display:none}.actions{gap:6px;flex-wrap:wrap;justify-content:flex-end}.button{font-size:11px;padding:9px 12px}.intro{margin-top:2vh}.intro p{max-width:270px}.bottom{position:static;margin-top:auto;align-items:stretch;flex-direction:column;gap:14px;padding-top:20px}.controls{width:100%;padding:18px 20px}.control-body{padding-top:18px}.telemetry{text-align:left;max-width:none;font-size:10px}.telemetry strong{font-size:18px}.telemetry p{margin-top:2px}.metric-note{display:block}.controls[open]~.telemetry{display:none}}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}.glint{animation:none}}
+</style>
+</head>
+<body>
+<div class="sky" aria-hidden="true"><canvas id="stars"></canvas><canvas id="sky"></canvas><div id="glints"></div></div>
+<main class="interface">
+  <header>
+    <div class="brand">What_if <span>背景实验 / 02</span></div>
+    <div class="actions">
+      <button id="pause" class="button primary" disabled>加载中</button>
+      <button id="reading" class="button" aria-pressed="false">阅读效果</button>
+      <button id="quiet" class="button" aria-pressed="false">纯净观看</button>
+    </div>
+  </header>
+  <section class="intro">
+    <span class="eyebrow">DRAWN BY LIGHT, NOT LOADED</span>
+    <h1>这一片星空，<br>此刻才诞生。</h1>
+    <p>星云和星点由浏览器实时计算生成。<br>云层、微光与暗尘，以不同的节奏缓慢变化。<br>拖动画面或滚轮移动，Ctrl/⌘＋滚轮缩放。</p>
+    <div class="live"><i></i><span id="status" role="status">正在生成星空……</span></div>
+  </section>
+  <div class="bottom">
+    <details id="controls" class="controls" open>
+      <summary>绘制设置 <small>LIVE PREVIEW</small></summary>
+      <div class="control-body">
+        <div class="selects">
+          <label for="quality">云层精度<select id="quality"><option value="low">省电</option><option value="balanced" selected>均衡</option><option value="high">精细</option></select></label>
+          <label for="rate">目标帧率<select id="rate"><option value="15">15 帧 / 秒</option><option value="24">24 帧 / 秒</option><option value="30" selected>30 帧 / 秒</option></select></label>
+        </div>
+        <p class="hint">没有背景图片。星点随画布延伸，云层分层流动。<br>拖动时临时降低云层精度；持续掉帧时也会自动调整。</p>
+      </div>
+    </details>
+    <div class="telemetry" aria-label="绘制状态">
+      <div><strong id="fps">—</strong>云层帧 / 秒 <span id="target"></span></div>
+      <p>云层尺寸 <span id="resolution">—</span> · JS 提交 <span id="cpu">—</span></p>
+      <span class="metric-note">JS 提交不含 GPU 执行时间；此处未测量功耗。</span>
+      <p>独立预览 · 不调用模型</p>
+    </div>
+  </div>
+</main>
+<article id="reading-card" class="reading-card" hidden>
+  <small>STORY TRACE / 阅读效果</small>
+  <h2>如果那晚，我们认真谈一谈</h2>
+  <p>我们没有急着给这段关系下结论，而是先听完彼此的话。窗外的灯光渐渐暗了，未来仍然有不止一种可能。</p>
+  <button id="close-reading" class="button">继续看星空</button>
+</article>
+<script type="module" src="./procedural-nebula.mjs"></script>
+</body>
+</html>

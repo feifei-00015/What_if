@@ -3,16 +3,16 @@ import { generationPhase, plannedLevels, storyProgress, SUBTREE_STRATEGY, SUBTRE
 import { createStoryBeams } from './visual/light-beams.mjs';
 import { createWaterSurface } from './visual/water-surface.mjs';
 import { apiUrl } from './api-config.mjs';
+import { EXAMPLE_CONTEXT, EXAMPLE_SCENARIO, EXAMPLE_TOTAL, createExampleStory, revealExampleBatch } from './example-story.mjs';
 const STORAGE_KEY = 'what-if-tree-v2';
 const BACKUP_KEY = 'what-if-tree-v2-backup';
 const REBUILD_KEY = 'what-if-tree-v2-rebuild';
 const ACTIVE_STORY_KEY = 'what-if-active-story-id';
 const GENERATION_VERSION = 2;
 const GUEST_KEY = 'what-if-guest-token';
-const OWN_KEY = 'what-if-own-api-key';
+sessionStorage.removeItem('what-if-own-api-key');
 const OWN_BASE_URL = 'what-if-own-base-url';
 const OWN_MODEL = 'what-if-own-model';
-const KEY_PROMPT_DAY = 'what-if-key-prompt-day';
 const MODES = {
   light: { depth: 8, batchLevels: 3, description: '三阶段推演，约 15 条路线；主要路径约 6–8 层。' },
   normal: { depth: 12, batchLevels: 3, description: '三阶段推演，约 30 条路线；主要路径约 8–10 层。' },
@@ -27,6 +27,8 @@ const waterSurface = createWaterSurface(document.querySelector('#water-surface')
 const clearButton = document.querySelector('#clear');
 const resumeButton = document.querySelector('#resume');
 const stopButton = document.querySelector('#stop');
+const exitStoryDialog = document.querySelector('#exit-story-dialog');
+const exitStoryConfirm = document.querySelector('#exit-story-confirm');
 const rerunButton = document.querySelector('#rerun');
 const modeInputs = [...document.querySelectorAll('input[name="mode"]')];
 const modeNote = document.querySelector('#mode-note');
@@ -42,8 +44,8 @@ const frameContent = document.querySelector('#frame-content');
 let tree = loadTree();
 if (tree?.id && !localStorage.getItem(ACTIVE_STORY_KEY)) localStorage.setItem(ACTIVE_STORY_KEY, tree.id);
 let ready = false;
-let siteReady = false;
-let siteModel = '';
+let exampleSelected = false;
+let exampleReturnState = null;
 let busy = false;
 let autoRunning = false;
 let stopRequested = false;
@@ -51,58 +53,75 @@ let rebuildCandidate = null;
 let trialEnabled = false;
 let guestToken = localStorage.getItem(GUEST_KEY);
 let trialInfo = null;
-let ownApiKey = sessionStorage.getItem(OWN_KEY) || '';
+let ownApiKey = '';
 let ownBaseUrl = sessionStorage.getItem(OWN_BASE_URL) || '';
 let ownModel = sessionStorage.getItem(OWN_MODEL) || '';
-let siteQuotaExhausted = false;
 const keyDialog = document.querySelector('#api-key-dialog');
 const keyInput = document.querySelector('#api-key-input');
 const baseUrlInput = document.querySelector('#api-base-url-input');
 const modelInput = document.querySelector('#api-model-input');
 const keyError = document.querySelector('#api-key-error');
 const keyMenuButton = document.querySelector('#open-api-key');
+const exampleButton = document.querySelector('#load-example');
+const exitExampleButton = document.querySelector('#exit-example');
+const modeDialog = document.querySelector('#mode-api-dialog');
+let lastMode = tree?.mode || 'normal';
+let requestedMode = null;
 
 function hasOwnApiConfig() {
   return !!(ownApiKey && ownBaseUrl && ownModel);
 }
 
 function openKeyDialog() {
-  if (!trialEnabled || keyDialog.open) return;
+  if (keyDialog.open) return;
   document.querySelector('.menu').open = false;
-  document.querySelector('#api-key-description').textContent = !siteReady
-    ? '填写接口地址、模型名称和 API Key，使用自己的模型服务继续推演；模型费用由你的账号承担。'
-    : trialInfo?.remainingToday > 0 && !siteQuotaExhausted
-      ? '可以提前配置自己的模型服务；今天剩余的免费故事会优先使用站点额度。使用个人配置时，模型费用由你的账号承担。'
-      : `${siteQuotaExhausted ? '本站今天的免费额度已用完。' : '今天的免费故事次数已用完。'}填写接口地址、模型名称和 API Key 后可以继续创建故事；模型费用由你的账号承担。`;
   baseUrlInput.value = ownBaseUrl;
   modelInput.value = ownModel;
-  keyInput.value = ownApiKey;
+  keyInput.value = '';
+  keyInput.placeholder = ownApiKey ? '已配置，更新时请重新输入 Key' : '输入该模型服务的 API Key';
   keyError.textContent = '';
-  document.querySelector('#api-key-remove').hidden = !ownApiKey;
+  document.querySelector('#api-key-remove').hidden = !ownBaseUrl && !ownModel;
   keyDialog.showModal();
   (ownBaseUrl ? keyInput : baseUrlInput).focus();
 }
 
-function maybePromptForKey() {
-  if (!trialEnabled || !trialInfo?.keyPromptRequired || hasOwnApiConfig() ||
-      sessionStorage.getItem(KEY_PROMPT_DAY) === trialInfo.day) return;
-  sessionStorage.setItem(KEY_PROMPT_DAY, trialInfo.day);
-  openKeyDialog();
-}
-
 keyMenuButton.addEventListener('click', openKeyDialog);
-document.querySelector('#api-key-close').addEventListener('click', () => keyDialog.close());
+const modeHelp = document.querySelector('.mode-help');
+document.querySelector('#intro-api').addEventListener('click', () => {
+  modeHelp.open = false;
+  openKeyDialog();
+});
+document.addEventListener('click', event => {
+  if (!modeHelp.contains(event.target)) modeHelp.open = false;
+});
+modeHelp.addEventListener('keydown', event => {
+  if (event.key === 'Escape') {
+    modeHelp.open = false;
+    modeHelp.querySelector('summary').focus();
+  }
+});
+keyDialog.addEventListener('cancel', () => { keyInput.value = ''; });
+window.addEventListener('pagehide', () => {
+  ownApiKey = '';
+  keyInput.value = '';
+  keyDialog.close();
+  updateApiNote();
+});
+document.querySelector('#api-key-close').addEventListener('click', () => {
+  keyInput.value = '';
+  keyDialog.close();
+});
 document.querySelector('#api-key-remove').addEventListener('click', () => {
   ownApiKey = '';
   ownBaseUrl = '';
   ownModel = '';
-  sessionStorage.removeItem(OWN_KEY);
+  keyInput.form.reset();
   sessionStorage.removeItem(OWN_BASE_URL);
   sessionStorage.removeItem(OWN_MODEL);
-  ready = siteReady;
   setBusy(busy);
   keyDialog.close();
-  updateTrialNote();
+  updateApiNote();
+  status.textContent = '已清除个人 API 配置。';
 });
 document.querySelector('#api-key-form').addEventListener('submit', event => {
   event.preventDefault();
@@ -128,32 +147,56 @@ document.querySelector('#api-key-form').addEventListener('submit', event => {
   ownApiKey = value;
   ownBaseUrl = baseUrl;
   ownModel = model;
-  sessionStorage.setItem(OWN_KEY, value);
+  keyInput.value = '';
   sessionStorage.setItem(OWN_BASE_URL, baseUrl);
   sessionStorage.setItem(OWN_MODEL, model);
-  ready = siteReady || hasOwnApiConfig();
   setBusy(busy);
   keyDialog.close();
-  updateTrialNote();
-  status.textContent = '模型 API 已在本次浏览器会话中配置。可以继续推演或新建故事。';
+  updateApiNote();
+  status.textContent = '已配置个人 API。刷新后需重新输入 Key。';
 });
 
-function updateTrialNote() {
-  if (!trialInfo) return;
-  const note = document.querySelector('#trial-info');
-  if (trialInfo.activeStoryId) note.textContent = '当前故事可暂停后继续';
-  else if (!siteReady) note.textContent = `免费体验暂未开放 · ${hasOwnApiConfig() ? '已配置个人 API' : '可配置个人 API'}`;
-  else if (trialInfo.remainingToday > 0 && !siteQuotaExhausted) note.textContent = `免费体验 · 今天还可新建 ${trialInfo.remainingToday} 个故事`;
-  else note.textContent = `${siteQuotaExhausted ? '本站免费额度已用完' : '免费次数已用完'} · ${hasOwnApiConfig() ? '已配置个人 API' : '可配置个人 API'}`;
+function updateApiNote() {
+  const note = document.querySelector('#api-info');
+  note.textContent = exampleSelected ? ''
+    : hasOwnApiConfig() ? '使用个人 API，费用由你的模型账号承担' : '此模式需要配置个人 API';
   keyMenuButton.textContent = hasOwnApiConfig() ? '管理我的 API' : '配置自己的 API';
-  modelInfo.textContent = (tree?.funding === 'own' || !siteReady || trialInfo.remainingToday === 0 || siteQuotaExhausted) && hasOwnApiConfig()
-    ? `个人模型 · ${ownModel}` : siteReady ? `本站模型 · ${siteModel}` : '尚未配置模型 API';
+  modelInfo.textContent = exampleSelected ? '预设示例 · 无模型调用'
+    : hasOwnApiConfig() ? `个人模型 · ${ownModel}` : '尚未配置个人 API';
 }
+
+function modelOptions() {
+  return { headers: { 'X-User-Api-Key': ownApiKey },
+    body: { modelConfig: { baseUrl: ownBaseUrl, model: ownModel } } };
+}
+
+function ensureModeAccess(mode) {
+  if (hasOwnApiConfig()) return true;
+  requestedMode = mode;
+  if (!modeDialog.open) modeDialog.showModal();
+  return false;
+}
+
+document.querySelector('#mode-api-confirm').addEventListener('click', () => {
+  const mode = requestedMode;
+  requestedMode = null;
+  modeDialog.close();
+  selectMode(mode);
+  lastMode = mode;
+  updateModeControl();
+  openKeyDialog();
+});
+document.querySelector('#mode-api-back').addEventListener('click', () => modeDialog.close());
+modeDialog.addEventListener('close', () => {
+  if (requestedMode) { selectMode(lastMode); requestedMode = null; updateModeControl(); }
+});
 
 async function trialFetch(path, options = {}) {
   const response = await fetch(apiUrl(path), {
     ...options,
-    headers: { 'Content-Type': 'application/json', ...(guestToken ? { Authorization: `Bearer ${guestToken}` } : {}) },
+    redirect: 'error',
+    headers: { 'Content-Type': 'application/json', ...(guestToken ? { Authorization: `Bearer ${guestToken}` } : {}),
+      ...options.headers },
   });
   const result = await response.json();
   if (!response.ok) {
@@ -165,33 +208,19 @@ async function trialFetch(path, options = {}) {
 }
 
 async function refreshTrialStatus() {
-  const previousDay = trialInfo?.day;
   trialInfo = await trialFetch('/trial/status');
-  if (previousDay && previousDay !== trialInfo.day) siteQuotaExhausted = false;
-  updateTrialNote();
 }
 
 async function createTrialStory({ scenario, context, mode }) {
-  const funding = siteReady && trialInfo?.remainingToday > 0 && !siteQuotaExhausted ? 'site' : 'own';
-  if (funding === 'own' && !hasOwnApiConfig()) {
-    openKeyDialog();
+  if (!ensureModeAccess(mode)) {
     throw new Error('请先配置接口地址、模型名称和 API Key，再新建故事');
   }
-  let story;
-  try {
-    ({ story } = await trialFetch('/trial/stories', {
-      method: 'POST', body: JSON.stringify({ scenario, context, mode, funding, generationStrategy: SUBTREE_STRATEGY }),
-    }));
-  } catch (error) {
-    if (funding === 'site' && error.status === 429) {
-      await refreshTrialStatus();
-      siteQuotaExhausted = error.message.includes('全站体验额度');
-      updateTrialNote();
-      if (hasOwnApiConfig()) return createTrialStory({ scenario, context, mode });
-      openKeyDialog();
-    }
-    throw error;
-  }
+  const options = modelOptions();
+  const { story } = await trialFetch('/trial/stories', {
+    method: 'POST', headers: options.headers,
+    body: JSON.stringify({ scenario, context, mode, generationStrategy: SUBTREE_STRATEGY,
+      ...options.body }),
+  });
   await refreshTrialStatus();
   return { ...story, generationVersion: GENERATION_VERSION };
 }
@@ -218,13 +247,18 @@ function selectMode(mode) {
   modeInputs.find(input => input.value === normalizeMode(mode)).checked = true;
 }
 
-selectMode(tree?.mode);
+selectMode(tree?.mode || 'normal');
 
 function updateModeControl() {
   const selected = selectedMode();
-  modeNote.textContent = MODES[selected].description + '路线数为参考，实际随故事变化；稳定结局会提前结束。';
-  applyModeButton.hidden = !tree || (selected === normalizeMode(tree.mode) && tree.generationStrategy === SUBTREE_STRATEGY);
+  modeInputs.find(input => input.value === 'normal').nextElementSibling.querySelector('small').textContent = exampleSelected
+    ? '预设示例 · 无需 API' : '自配 API · 约 8–10 层 · 三阶段';
+  modeNote.textContent = exampleSelected ? ''
+    : MODES[selected].description + '路线数为参考，实际随故事变化；稳定结局会提前结束。';
+  for (const input of modeInputs) input.disabled = busy || exampleSelected;
+  applyModeButton.hidden = exampleSelected || !tree || (selected === normalizeMode(tree.mode) && tree.generationStrategy === SUBTREE_STRATEGY);
   applyModeButton.disabled = busy || !ready || !tree;
+  updateApiNote();
 }
 
 function pathItem(node) {
@@ -272,6 +306,7 @@ function loadTree() {
 }
 
 function saveTree(source = tree, key = STORAGE_KEY) {
+  if (source?.example) return true;
   try {
     const activeId = localStorage.getItem(ACTIVE_STORY_KEY);
     if (source?.id && activeId && source.id !== activeId) return false;
@@ -316,13 +351,16 @@ function leafStats(source = tree) {
 }
 
 async function prepareStory(source = tree) {
+  const options = modelOptions();
   const response = await fetch(apiUrl('/prepare'), {
+    redirect: 'error',
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(trialEnabled ? { Authorization: `Bearer ${guestToken}` } : {}),
-      ...(trialEnabled && source.funding === 'own' ? { 'X-User-Api-Key': ownApiKey } : {}) },
+      ...options.headers },
     body: JSON.stringify(trialEnabled ? { storyId: source.id, scenario: source.scenario, context: source.context,
-      ...(source.funding === 'own' ? { modelConfig: { baseUrl: ownBaseUrl, model: ownModel } } : {}) }
-      : { scenario: source.scenario, context: source.context }),
+      ...options.body }
+      : { scenario: source.scenario, context: source.context,
+        ...options.body }),
   });
   const result = await response.json();
   if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
@@ -330,16 +368,18 @@ async function prepareStory(source = tree) {
 }
 
 async function generate(source, node, path, levels, stage) {
+  const options = modelOptions();
   const response = await fetch(apiUrl('/generate'), {
+    redirect: 'error',
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(trialEnabled ? { Authorization: `Bearer ${guestToken}` } : {}),
-      ...(trialEnabled && source.funding === 'own' ? { 'X-User-Api-Key': ownApiKey } : {}) },
+      ...options.headers },
     body: JSON.stringify(trialEnabled ? { storyId: source.id, branchId: node.id, levels,
       frame: source.frame,
       branchState: node.memory || '',
       currentEvent: node === source.root ? null : { title: node.title, story: node.story },
       legacyPath: stage || !node.memory ? path : [],
-      ...(source.funding === 'own' ? { modelConfig: { baseUrl: ownBaseUrl, model: ownModel } } : {}) } : {
+      ...options.body } : {
       frame: source.frame,
       branchState: node.memory || '',
       currentEvent: node === source.root ? null : { title: node.title, story: node.story },
@@ -349,6 +389,7 @@ async function generate(source, node, path, levels, stage) {
       mode: normalizeMode(source.mode),
       targetDepth: roundLimit(source),
       levels,
+      ...options.body,
     }),
   });
   const result = await response.json();
@@ -367,24 +408,24 @@ async function generate(source, node, path, levels, stage) {
 
 function setBusy(value) {
   busy = value;
-  submitButton.disabled = value || !ready || !!tree;
-  for (const input of modeInputs) input.disabled = value;
+  submitButton.disabled = value || (!ready && !exampleSelected) || !!tree;
+  for (const input of modeInputs) input.disabled = value || exampleSelected;
   applyModeButton.disabled = value || !ready || !tree;
-  clearButton.disabled = value;
+  clearButton.disabled = false;
   resumeButton.disabled = value;
   rerunButton.disabled = value;
   keyMenuButton.disabled = value;
+  exampleButton.disabled = value || exampleSelected;
+  exitExampleButton.disabled = false;
 }
 
 async function runAuto({ source = tree, key = STORAGE_KEY, rebuilding = false } = {}) {
+  if (source?.example) return runExample();
   if (busy || !source || !ready) return;
-  if (trialEnabled && source.funding === 'own' && !hasOwnApiConfig()) {
-    status.textContent = '继续这条故事需要配置你的模型 API。';
-    openKeyDialog();
-    return;
-  }
+  if (!ensureModeAccess(source.mode)) return;
+  const isCurrent = () => source === (rebuilding ? rebuildCandidate : tree);
   if (trialEnabled && !source.id) {
-    status.textContent = '旧本机故事仍可浏览；免费体验请新建故事。';
+    status.textContent = '旧本机故事仍可浏览；请新建故事后继续推演。';
     return;
   }
   autoRunning = true;
@@ -398,9 +439,11 @@ async function runAuto({ source = tree, key = STORAGE_KEY, rebuilding = false } 
     status.textContent = '正在把原始故事整理成事实、时间线、动机与未知信息……';
     try {
       source.frame = await prepareStory(source);
+      if (!isCurrent()) return;
       if (!saveTree(source, key)) throw new Error('本机保存空间不足，请先保留当前页面');
       if (!rebuilding) render();
     } catch (error) {
+      if (!isCurrent()) return;
       failure = `故事整理中断：${error.message}`;
     }
   }
@@ -416,15 +459,18 @@ async function runAuto({ source = tree, key = STORAGE_KEY, rebuilding = false } 
     calls++;
     try {
       const children = await generate(source, node, path.map(pathItem), levels, stage);
+      if (!isCurrent()) return;
       if (children.length) node.children.push(...children);
       else node.terminal = true;
       if (!saveTree(source, key)) throw new Error('本机保存空间不足，请先保留当前页面');
       if (!rebuilding) render();
     } catch (error) {
+      if (!isCurrent()) return;
       failure = `「${node.title}」推演中断：${error.message}`;
       break;
     }
   }
+  if (!isCurrent()) return;
   autoRunning = false;
   setBusy(false);
   const { pending, ended, capped } = leafStats(source);
@@ -450,10 +496,7 @@ async function runAuto({ source = tree, key = STORAGE_KEY, rebuilding = false } 
     ? `推演完成：${ended} 条故事线自然结束${capped ? `，${capped} 条${isSubtreeStrategy(source.generationStrategy) ? '保留开放结尾' : `抵达 ${roundLimit(source)} 轮目标`}` : ''}。`
     : stopRequested ? `已暂停。${ended} 条已结束，${pending.length} 条待续。`
       : `已保存进度。${pending.length} 条待续，可继续计算。`);
-  if (trialEnabled) {
-    await refreshTrialStatus().catch(() => {});
-    if (!failure && pending.length === 0) maybePromptForKey();
-  }
+  if (trialEnabled) await refreshTrialStatus().catch(() => {});
 }
 
 function startRebuildIfNeeded() {
@@ -494,7 +537,7 @@ const drawerPanel = document.querySelector('#drawer-panel');
 const drawerToggle = document.querySelector('#drawer-toggle');
 const starFlight = document.querySelector('#star-flight');
 let drawerOpen = !tree;
-let view = { x: 150, y: 350, k: 1 };
+let view = { x: 150, y: 350, k: .3 };
 let graph = { nodes: [], edges: [], bounds: null };
 let renderedBeams = [];
 let openPanels = new Map();
@@ -520,20 +563,89 @@ function setDrawer(open) {
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+exampleButton.addEventListener('click', () => {
+  if (busy || exampleSelected) return;
+  exampleReturnState = { scenario: form.elements.scenario.value, context: form.elements.context.value, mode: selectedMode() };
+  exampleSelected = true;
+  tree = null;
+  selectMode('normal');
+  form.elements.scenario.value = EXAMPLE_SCENARIO;
+  form.elements.context.value = EXAMPLE_CONTEXT;
+  scenarioError.textContent = '';
+  contextError.textContent = '';
+  for (const field of [form.elements.scenario, form.elements.context]) field.setAttribute('aria-invalid', 'false');
+  drawerOpen = true;
+  render();
+  status.textContent = '';
+  submitButton.focus();
+});
+
+function exitExample() {
+  stopRequested = true;
+  autoRunning = false;
+  exampleSelected = false;
+  tree = null;
+  starFlight.hidden = true;
+  document.body.classList.remove('is-transitioning');
+  setBusy(false);
+  form.elements.scenario.value = exampleReturnState?.scenario || '';
+  form.elements.context.value = exampleReturnState?.context || '';
+  selectMode('normal');
+  lastMode = selectedMode();
+  exampleReturnState = null;
+  drawerOpen = true;
+  render();
+  status.textContent = '';
+}
+exitExampleButton.addEventListener('click', exitExample);
+
+async function runExample() {
+  if (busy || !tree?.example) return;
+  const source = tree;
+  autoRunning = true;
+  stopRequested = false;
+  stopButton.disabled = false;
+  setBusy(true);
+  render();
+  try {
+    while (!stopRequested) {
+      const { pending } = leafStats(source);
+      if (!pending.length) break;
+      const { node, stage } = pending[0];
+      status.textContent = '当前是示例模式，仅展示使用效果';
+      await pause(1800 + stage * 600);
+      if (tree !== source) return;
+      if (stopRequested) break;
+      revealExampleBatch(source);
+      render();
+    }
+  } finally {
+    if (tree === source) {
+      autoRunning = false;
+      setBusy(false);
+      render();
+    }
+  }
+  status.textContent = '当前是示例模式，仅展示使用效果';
+}
+
 async function enterStarMap() {
+  const source = tree;
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
     render(); showRoot(); setDrawer(false);
     return;
   }
   const card = drawerPanel.getBoundingClientRect();
-  const canvas = treeScroll.getBoundingClientRect();
-  const landing = {
-    x: canvas.left + Math.min(150, canvas.width * .13),
-    y: canvas.top + canvas.height / 2,
-  };
   document.body.classList.add('is-transitioning');
   try {
     await pause(330);
+    if (tree !== source) return;
+    render(); showRoot(); setDrawer(false);
+    const canvas = treeScroll.getBoundingClientRect();
+    const landing = {
+      x: canvas.left + canvas.width / 2,
+      y: canvas.top + canvas.height / 2,
+    };
     starFlight.hidden = false;
     const start = { x: card.left + card.width / 2 - 9, y: card.top + card.height / 2 - 9 };
     const flight = starFlight.animate([
@@ -542,7 +654,6 @@ async function enterStarMap() {
       { left: `${landing.x - 9}px`, top: `${landing.y - 9}px`, transform: 'scale(.72)', opacity: 1, offset: .82 },
       { left: `${landing.x - 9}px`, top: `${landing.y - 9}px`, transform: 'scale(2.2)', opacity: 0, offset: 1 },
     ], { duration: 1450, easing: 'cubic-bezier(.34,.08,.25,1)', fill: 'forwards' });
-    render(); showRoot(); setDrawer(false);
     await flight.finished;
     flight.cancel();
   } finally {
@@ -560,7 +671,6 @@ function applyView() {
   treeView.style.setProperty('--node-scale', String(nodeScale));
   treeView.style.setProperty('--label-scale', String(Math.max(1, 0.8 / view.k) / nodeScale));
   treeView.classList.toggle('overview', view.k < 0.55);
-  document.querySelector('#zoom-value').textContent = `${Math.round(view.k * 100)}%`;
 }
 
 function scheduleView() {
@@ -938,13 +1048,23 @@ function renderFrame() {
 function render() {
   document.body.classList.toggle('is-intro', !tree);
   document.body.classList.toggle('has-story', !!tree);
-  submitButton.disabled = busy || !ready || !!tree;
-  rerunButton.disabled = busy || !ready || !tree;
-  form.elements.scenario.readOnly = !!tree;
-  form.elements.context.readOnly = !!tree;
+  document.body.classList.toggle('is-example', exampleSelected);
+  submitButton.disabled = busy || (!ready && !exampleSelected) || !!tree;
+  rerunButton.disabled = busy || (!ready && !exampleSelected) || !tree;
+  form.elements.scenario.readOnly = !!tree || exampleSelected;
+  form.elements.context.readOnly = !!tree || exampleSelected;
+  exampleButton.hidden = false;
+  exitExampleButton.hidden = !exampleSelected;
+  exampleButton.disabled = busy || exampleSelected;
+  exitExampleButton.disabled = false;
+  clearButton.hidden = exampleSelected || !tree;
+  document.querySelector('#jump-root').hidden = exampleSelected || !tree;
+  document.querySelector('#example-status').hidden = !exampleSelected || !!tree;
+  submitButton.classList.toggle('example-guide', exampleSelected && !tree);
   document.querySelector('#form-foot').hidden = !!tree;
   document.querySelector('#readonly-note').hidden = !tree;
   document.querySelector('#empty-note').hidden = !!tree;
+  updateInputCounts();
   updateModeControl();
   renderFrame();
   if (!tree) {
@@ -960,14 +1080,18 @@ function render() {
     setDrawer(drawerOpen); return;
   }
   const { pending, ended, capped, deepest, stage } = leafStats();
-  storyTitle.textContent = '故事的起点';
+  storyTitle.textContent = tree.example ? '旅行之后 · 预设示例' : '故事的起点';
   const limit = roundLimit();
   statsView.textContent = `${stage ? `阶段 ${stage}/3 · ${deepest} 层` : `${deepest} / ${limit} 轮`} · ${ended} 条已结束 · ${pending.length} 条待延伸${capped ? ` · ${capped} 条${stage ? '开放结尾' : '达目标'}` : ''}`;
   document.querySelector('#progress-fill').style.width = `${stage ? (pending.length ? (stage - 1) / 3 * 100 : 100) : Math.min(100, deepest / limit * 100)}%`;
-  resumeButton.hidden = autoRunning || (trialEnabled && !tree.id) || (!rebuildCandidate && pending.length === 0);
-  resumeButton.textContent = rebuildCandidate ? '继续重建' : '继续推演';
-  document.querySelector('#restore-old').hidden = !localStorage.getItem(BACKUP_KEY);
-  stopButton.hidden = !autoRunning;
+  if (tree.example) {
+    statsView.textContent = `预设示例 · 阶段 ${stage}/3 · ${tree.revealed + 1}/${EXAMPLE_TOTAL} 个节点 · ${ended} 个结尾`;
+    document.querySelector('#progress-fill').style.width = `${(tree.revealed + 1) / EXAMPLE_TOTAL * 100}%`;
+  }
+  resumeButton.hidden = exampleSelected || autoRunning || (trialEnabled && !tree.id) || (!rebuildCandidate && pending.length === 0);
+  resumeButton.textContent = tree.example ? '继续播放示例' : rebuildCandidate ? '继续重建' : '继续推演';
+  document.querySelector('#restore-old').hidden = exampleSelected || !localStorage.getItem(BACKUP_KEY);
+  stopButton.hidden = true;
   form.elements.scenario.value = tree.scenario;
   form.elements.context.value = tree.context || '';
   renderMap();
@@ -976,8 +1100,9 @@ function render() {
 
 function showRoot() {
   stopCamera();
-  view = { k: 1, x: Math.min(150, treeScroll.clientWidth * 0.13), y: treeScroll.clientHeight / 2 };
-  if (openPanels.size) renderMap({ focusId: 'r' });
+  const changedScale = view.k !== .3;
+  view = { k: .3, x: treeScroll.clientWidth / 2, y: treeScroll.clientHeight / 2 };
+  if (openPanels.size || changedScale) renderMap({ focusId: 'r' });
   applyView();
 }
 
@@ -1054,14 +1179,16 @@ treeScroll.addEventListener('keydown', event => {
 });
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape') return;
+  if (!tree || keyDialog.open || modeDialog.open || exitStoryDialog.open) return;
   if (openPanels.size) closeFromDepth(Math.max(...openPanels.keys()));
   else if (drawerOpen) setDrawer(false);
 });
-document.querySelector('#zoom-in').addEventListener('click', () => zoomBy(1.2));
-document.querySelector('#zoom-out').addEventListener('click', () => zoomBy(1 / 1.2));
 drawerToggle.addEventListener('click', () => setDrawer(!drawerOpen));
 window.addEventListener('resize', () => { applyView(); });
-for (const input of modeInputs) input.addEventListener('change', updateModeControl);
+for (const input of modeInputs) input.addEventListener('change', () => {
+  if (ensureModeAccess(selectedMode())) lastMode = selectedMode();
+  updateModeControl();
+});
 
 function validateStoryInput(field, errorView, message) {
   const valid = !!field.value.trim();
@@ -1070,10 +1197,18 @@ function validateStoryInput(field, errorView, message) {
   return valid;
 }
 
+function updateInputCounts() {
+  for (const name of ['context', 'scenario']) {
+    const field = form.elements[name];
+    document.querySelector(`#${name}-hint`).textContent = `${field.value.length} / ${field.maxLength}`;
+  }
+}
+
 for (const [field, errorView] of [
   [form.elements.context, contextError],
   [form.elements.scenario, scenarioError],
 ]) field.addEventListener('input', () => {
+  updateInputCounts();
   if (field.value.trim()) {
     field.setAttribute('aria-invalid', 'false');
     errorView.textContent = '';
@@ -1082,7 +1217,16 @@ for (const [field, errorView] of [
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
-  if (busy || tree || !ready) return;
+  if (busy || tree || (!ready && !exampleSelected)) return;
+  if (exampleSelected) {
+    tree = createExampleStory();
+    const source = tree;
+    setBusy(true);
+    try { await enterStarMap(); } finally { if (tree === source) setBusy(false); }
+    if (tree !== source) return;
+    await runExample();
+    return;
+  }
   const scenario = form.elements.scenario.value.trim();
   const context = form.elements.context.value.trim();
   const contextValid = validateStoryInput(form.elements.context, contextError, '请先说出你的故事');
@@ -1092,6 +1236,7 @@ form.addEventListener('submit', async event => {
     return;
   }
   const mode = selectedMode();
+  if (!ensureModeAccess(mode)) return;
   try {
     tree = trialEnabled ? await createTrialStory({ scenario, context, mode }) : {
       scenario, context, mode, targetDepth: SUBTREE_MODES[mode].depth, generationVersion: GENERATION_VERSION, generationStrategy: SUBTREE_STRATEGY,
@@ -1108,14 +1253,21 @@ form.addEventListener('submit', async event => {
     return;
   }
   status.textContent = '你的故事正在汇聚成一枚星光……';
+  const source = tree;
   await enterStarMap();
-  await runAuto();
+  if (tree === source) await runAuto();
 });
 
-resumeButton.addEventListener('click', () => rebuildCandidate
+resumeButton.addEventListener('click', () => tree?.example ? runExample() : rebuildCandidate
   ? runAuto({ source: rebuildCandidate, key: REBUILD_KEY, rebuilding: true }) : runAuto());
 
 async function rerunCurrentStory() {
+  if (tree?.example && !busy) {
+    tree = createExampleStory();
+    render(); showRoot(); setDrawer(false);
+    await runExample();
+    return;
+  }
   if (busy || !tree || !ready) return;
   const previous = tree;
   const mode = selectedMode();
@@ -1150,35 +1302,56 @@ applyModeButton.addEventListener('click', rerunCurrentStory);
 stopButton.addEventListener('click', () => {
   stopRequested = true;
   stopButton.disabled = true;
-  status.textContent = '当前请求完成后暂停。';
+  status.textContent = tree?.example ? '正在暂停示例……' : '当前请求完成后暂停。';
 });
-clearButton.addEventListener('click', async () => {
-  if (busy) return;
-  if (trialEnabled && tree?.id) {
-    try {
-      await trialFetch(`/trial/stories/${tree.id}/abandon`, { method: 'POST', body: '{}' });
-      await refreshTrialStatus();
-    } catch (error) {
-      if (error.status !== 404) {
-        status.textContent = error.message;
-        return;
+clearButton.addEventListener('click', () => {
+  if (!tree || exampleSelected || exitStoryDialog.open) return;
+  document.querySelector('#exit-story-error').textContent = '';
+  exitStoryDialog.showModal();
+});
+document.querySelector('#exit-story-cancel').addEventListener('click', () => exitStoryDialog.close());
+exitStoryDialog.addEventListener('cancel', event => {
+  if (exitStoryConfirm.disabled) event.preventDefault();
+});
+exitStoryConfirm.addEventListener('click', async () => {
+  if (!tree || exampleSelected || exitStoryConfirm.disabled) return;
+  const source = tree;
+  exitStoryConfirm.disabled = true;
+  document.querySelector('#exit-story-cancel').disabled = true;
+  stopRequested = true;
+  try {
+    if (trialEnabled && source.id) {
+      try {
+        trialInfo = await trialFetch(`/trial/stories/${source.id}/abandon`, { method: 'POST', body: '{}' });
+      } catch (error) {
+        if (error.status !== 404) throw error;
       }
     }
+    if (tree !== source) { exitStoryDialog.close(); return; }
+    tree = null;
+    rebuildCandidate = null;
+    autoRunning = false;
+    setBusy(false);
+    localStorage.setItem(ACTIVE_STORY_KEY, crypto.randomUUID());
+    clearStoredStories();
+    form.elements.scenario.value = '';
+    form.elements.context.value = '';
+    form.elements.scenario.setAttribute('aria-invalid', 'false');
+    form.elements.context.setAttribute('aria-invalid', 'false');
+    scenarioError.textContent = '';
+    contextError.textContent = '';
+    selectMode('normal');
+    lastMode = 'normal';
+    render();
+    status.textContent = '';
+    setDrawer(true);
+    exitStoryDialog.close();
+  } catch (error) {
+    document.querySelector('#exit-story-error').textContent = `退出未完成：${error.message}。请重试。`;
+  } finally {
+    exitStoryConfirm.disabled = false;
+    document.querySelector('#exit-story-cancel').disabled = false;
   }
-  tree = null;
-  rebuildCandidate = null;
-  localStorage.setItem(ACTIVE_STORY_KEY, crypto.randomUUID());
-  clearStoredStories();
-  form.elements.scenario.value = '';
-  form.elements.context.value = '';
-  form.elements.scenario.setAttribute('aria-invalid', 'false');
-  form.elements.context.setAttribute('aria-invalid', 'false');
-  scenarioError.textContent = '';
-  contextError.textContent = '';
-  selectMode('normal');
-  render();
-  status.textContent = '可以说出新的故事，再写下一个“如果”。';
-  setDrawer(true);
 });
 document.querySelector('#jump-root').addEventListener('click', showRoot);
 document.querySelector('#restore-old').addEventListener('click', () => {
@@ -1202,6 +1375,7 @@ document.querySelector('#restore-old').addEventListener('click', () => {
 
 render();
 window.addEventListener('storage', event => {
+  if (exampleSelected) return;
   if (event.key !== ACTIVE_STORY_KEY && event.key !== STORAGE_KEY) return;
   tree = loadTree();
   if (tree) selectMode(tree.mode);
@@ -1213,26 +1387,32 @@ if (tree) {
   status.textContent = pending.length ? '已恢复故事。点击「继续推演」探索剩余走向。'
     : capped ? isSubtreeStrategy(tree.generationStrategy) ? '已恢复故事树；部分故事线保留开放结尾。' : `已恢复故事树；部分故事线到达 ${roundLimit()} 轮目标。` : '已恢复完整的故事树。';
 }
-try {
+if (location.protocol === 'file:') {
+  modelInfo.textContent = '请通过本地服务打开';
+  status.textContent = '当前直接打开了 HTML 文件。请在项目目录运行 npm start，再打开 http://127.0.0.1:3000。';
+} else try {
   const response = await fetch(apiUrl('/config'));
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const config = await response.json();
+  if (config.trial !== true) throw new Error('故事服务尚未就绪');
   trialEnabled = config.trial === true;
-  siteReady = config.ready === true;
-  siteModel = config.model || '';
-  ready = siteReady || (trialEnabled && hasOwnApiConfig());
-  modelInfo.textContent = siteReady ? `本站模型 · ${siteModel}` : '尚未配置模型 API';
+  modelInfo.textContent = '尚未配置模型 API';
   if (trialEnabled) {
     keyMenuButton.hidden = false;
     const guest = await trialFetch('/trial/guest', { method: 'POST', body: JSON.stringify({ token: guestToken }) });
     guestToken = guest.token;
     localStorage.setItem(GUEST_KEY, guestToken);
     await refreshTrialStatus();
-    if (trialInfo.currentStoryId && tree?.id !== trialInfo.currentStoryId) {
+    ready = true;
+    updateApiNote();
+    if (!exampleSelected && trialInfo.currentStoryId && tree?.id !== trialInfo.currentStoryId) {
       tree = null;
       localStorage.setItem(ACTIVE_STORY_KEY, crypto.randomUUID());
       clearStoredStories();
     }
-    if (trialInfo.activeStoryId && tree?.id === trialInfo.activeStoryId) {
+    if (exampleSelected) {
+      // Demo playback is independent of the visitor's saved story.
+    } else if (trialInfo.activeStoryId && tree?.id === trialInfo.activeStoryId) {
       selectMode(tree.mode);
       drawerOpen = false;
       status.textContent = '已恢复本浏览器保存的故事，可以继续推演。';
@@ -1244,12 +1424,11 @@ try {
       selectMode(tree.mode);
     }
   }
-} catch (error) {
-  modelInfo.textContent = '本机模型连接失败或访客身份无法恢复';
-  status.textContent = `访客初始化失败：${error.message}`;
+} catch {
+  modelInfo.textContent = '故事服务连接失败';
+  status.textContent = '暂时无法连接故事服务。请确认本地服务已启动，或稍后刷新重试；浏览器中保存的故事仍可查看。';
   ready = false;
 }
 render();
 if (tree) showRoot();
 startRebuildIfNeeded();
-maybePromptForKey();

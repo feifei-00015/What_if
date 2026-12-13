@@ -27,18 +27,34 @@ function fakeTable() {
   };
 }
 
-test('two cloud-backed instances atomically enforce the site story budget', async () => {
+test('two cloud-backed instances preserve separate stories without saving prose', async () => {
   const client = fakeTable();
   const options = { endpoint: 'https://example.com', instance: 'trial', table: 'state', client };
-  const left = createTrialStore(null, { stateBackend: createTablestoreState(options), limits: { siteStoriesPerDay: 1 } });
-  const right = createTrialStore(null, { stateBackend: createTablestoreState(options), limits: { siteStoriesPerDay: 1 } });
+  const left = createTrialStore(null, { stateBackend: createTablestoreState(options) });
+  const right = createTrialStore(null, { stateBackend: createTablestoreState(options) });
   const [a, b] = await Promise.all([left.guest(), right.guest()]);
   const input = { scenario: '如果重新谈谈', context: '两人此前失去联系。', mode: 'light' };
   const outcomes = await Promise.allSettled([left.createStory(a.token, input), right.createStory(b.token, input)]);
-  assert.equal(outcomes.filter(outcome => outcome.status === 'fulfilled').length, 1);
-  assert.equal(outcomes.find(outcome => outcome.status === 'rejected').reason.status, 429);
-  assert.equal((await left.status(a.token)).remainingToday + (await right.status(b.token)).remainingToday, 1);
+  assert.equal(outcomes.filter(outcome => outcome.status === 'fulfilled').length, 2);
+  assert.equal((await left.status(a.token)).currentStoryId, outcomes[0].value.id);
+  assert.equal((await right.status(b.token)).currentStoryId, outcomes[1].value.id);
   assert.equal(client.columns.data.includes('两人此前失去联系'), false);
+});
+
+test('cloud state remains readable by the previous function after rollback', async () => {
+  const stateBackend = createTablestoreState({
+    endpoint: 'https://example.com', instance: 'trial', table: 'state', client: fakeTable(),
+  });
+  const store = createTrialStore(null, { stateBackend });
+  const { token } = await store.guest();
+  const story = await store.createStory(token, { scenario: '如果投稿', context: '画画', mode: 'light' });
+  const { data } = await stateBackend.load();
+  const guest = Object.values(data.guests)[0];
+  assert.deepEqual(data.days, {});
+  assert.deepEqual(guest.starts, {});
+  assert.deepEqual(guest.completed, {});
+  assert.equal(data.stories[story.id].funding, 'own');
+  assert.deepEqual(data.stories[story.id].callsByDay, {});
 });
 
 test('personal model endpoint rejects internal addresses before a model request', () => {
